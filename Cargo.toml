@@ -4,11 +4,13 @@ members = ["app"]
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
 
 [package]
 name = "torrentspeedy"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [lib]
 

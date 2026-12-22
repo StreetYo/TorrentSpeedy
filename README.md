@@ -61,3 +61,7 @@ pwsh release.ps1
 ```
 
 Установщик появится в `dist`. Ядро лежит в `src`, окно на Tauri в `app`.
+
+## Лицензия
+
+[MIT](LICENSE)
