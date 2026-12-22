@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Окну доступны только команды самой программы",
+  "windows": ["main"],
+  "permissions": []
+}

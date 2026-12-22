@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>TorrentSpeedy</title>
+<link rel="stylesheet" href="style.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+
+<main id="setup" hidden>
+  <h1>Настройка</h1>
+  <form id="setup-form">
+    <label class="field">
+      <span>Ваше имя</span>
+      <input id="setup-name" maxlength="32" autocomplete="off" required>
+      <small>Его увидят друзья.</small>
+    </label>
+    <fieldset>
+      <legend>Чем вы качаете торренты</legend>
+      <label class="choice" id="choice-qbittorrent">
+        <input type="radio" name="client" value="qbittorrent">
+        <span><b>qBittorrent</b><small></small></span>
+      </label>
+      <label class="choice" id="choice-utorrent">
+        <input type="radio" name="client" value="utorrent">
+        <span><b>µTorrent</b><small></small></span>
+      </label>
+      <label class="choice" id="choice-manual">
+        <input type="radio" name="client" value="manual">
+        <span><b>Другая программа</b><small>Zona и остальные. Порт и ссылки нужно вписать самому.</small></span>
+      </label>
+    </fieldset>
+    <div id="manual" hidden>
+      <label class="field">
+        <span>Порт входящих соединений</span>
+        <input id="manual-port" type="number" min="1" max="65535">
+        <small>Он указан в настройках соединения вашей программы.</small>
+      </label>
+      <label class="field">
+        <span>Magnet-ссылки общих раздач, по одной в строке</span>
+        <textarea id="manual-links" rows="4" spellcheck="false"></textarea>
+        <small>Раздачи с закрытых трекеров не добавляйте.</small>
+      </label>
+    </div>
+    <p class="error" id="setup-error" role="alert"></p>
+    <div class="buttons">
+      <button type="button" class="plain" id="setup-cancel">Отмена</button>
+      <button class="primary">Продолжить</button>
+    </div>
+  </form>
+</main>
+
+<main id="qb" hidden>
+  <h1>Подключение qBittorrent</h1>
+  <div id="qb-wait" class="wait"><span class="spinner"></span><p id="qb-text" role="status"></p></div>
+  <form id="qb-password" hidden>
+    <p>В qBittorrent уже включён веб-интерфейс. Введите его пароль.</p>
+    <label class="field">
+      <span>Пароль веб-интерфейса</span>
+      <input id="qb-pass" type="password" autocomplete="off" required>
+    </label>
+    <div class="buttons">
+      <button type="button" class="plain" id="qb-reset">Не знаю пароль</button>
+      <button class="primary">Подключить</button>
+    </div>
+  </form>
+  <p class="error" id="qb-error" role="alert"></p>
+  <div class="buttons"><button type="button" class="plain" id="qb-back">Назад</button></div>
+</main>
+
+<main id="home" hidden>
+  <section id="hero">
+    <div>
+      <h1 id="hero-title"></h1>
+      <p id="hero-text"></p>
+    </div>
+    <button id="switch" role="switch" aria-checked="false" aria-label="Ускорение"><span></span></button>
+  </section>
+
+  <button id="client" class="line">
+    <span class="dot"></span>
+    <span class="grow"><b id="client-name"></b><small id="client-text"></small></span>
+    <span class="link">Сменить</span>
+  </button>
+
+  <section id="friends">
+    <h2>Друзья</h2>
+    <ul id="list"></ul>
+    <p id="empty">Здесь появятся друзья. Пригласите друга или вставьте код, который он прислал.</p>
+  </section>
+
+  <div class="buttons" id="actions">
+    <button class="secondary" id="open-join">Ввести код</button>
+    <button class="primary" id="open-invite">Пригласить друга</button>
+  </div>
+
+  <footer>
+    <span id="server"></span>
+    <button class="plain" id="open-settings">Настройки</button>
+  </footer>
+</main>
+
+<dialog id="invite">
+  <h2>Приглашение</h2>
+  <p>Отправьте код другу лично. Он подойдёт одному человеку и действует час.</p>
+  <textarea id="invite-code" rows="6" readonly spellcheck="false" aria-label="Код приглашения"></textarea>
+  <p class="note">Друг ставит TorrentSpeedy и нажимает «Ввести код». Пока он подключается, не выключайте программу.</p>
+  <p class="error" id="invite-error" role="alert"></p>
+  <div class="buttons">
+    <button class="plain" data-close>Закрыть</button>
+    <button class="primary" id="invite-copy">Скопировать код</button>
+  </div>
+</dialog>
+
+<dialog id="join">
+  <form id="join-form">
+    <h2>Код от друга</h2>
+    <textarea id="join-code" rows="6" spellcheck="false" placeholder="TS2-…" aria-label="Код приглашения" required></textarea>
+    <p class="error" id="join-error" role="alert"></p>
+    <div class="buttons">
+      <button type="button" class="plain" data-close>Отмена</button>
+      <button class="primary">Подключиться</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="friend">
+  <form id="friend-form">
+    <h2>Друг</h2>
+    <label class="field"><span>Имя</span><input id="friend-name" maxlength="32" autocomplete="off" required></label>
+    <div class="buttons">
+      <button type="button" class="danger" id="friend-remove">Удалить</button>
+      <button type="button" class="plain" data-close>Отмена</button>
+      <button class="primary">Сохранить</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="settings">
+  <form id="settings-form">
+    <h2>Настройки</h2>
+    <label class="field"><span>Ваше имя</span><input id="settings-name" maxlength="32" autocomplete="off" required></label>
+    <label class="check"><input type="checkbox" id="settings-auto"><span>Запускать вместе с Windows</span></label>
+    <p class="note">Закрытое окно не выключает программу, она остаётся рядом с часами. Чтобы выйти совсем, нажмите там на значок правой кнопкой.</p>
+    <button type="button" class="secondary" id="settings-report">Скопировать отчёт о работе</button>
+    <p class="error" id="settings-error" role="alert"></p>
+    <div class="buttons">
+      <button type="button" class="plain" data-close>Отмена</button>
+      <button class="primary">Сохранить</button>
+    </div>
+  </form>
+</dialog>
+
+<div id="toast" role="status" aria-live="polite"></div>
+<template id="row">
+  <li><button class="line">
+    <span class="dot"></span>
+    <span class="grow"><b></b><small></small></span>
+    <span class="speed"></span>
+    <span class="more" aria-hidden="true">⋯</span>
+  </button></li>
+</template>
+</body>
+</html>

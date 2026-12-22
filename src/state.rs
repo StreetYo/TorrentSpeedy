@@ -1,0 +1,461 @@
+//! Ключ устройства, друзья и приглашения. Всё лежит в одной папке данных.
+
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use data_encoding::BASE32_NOPAD;
+use iroh::{EndpointId, SecretKey};
+use serde::{Deserialize, Serialize};
+
+use crate::relay::Relay;
+
+pub const INVITE_SECRET_LEN: usize = 16;
+pub type InviteSecret = [u8; INVITE_SECRET_LEN];
+
+const INVITE_PREFIX: &str = "TS2-";
+const INVITE_HEAD: usize = 32 + INVITE_SECRET_LEN + 8;
+const MAX_INVITE_RELAYS: usize = 4;
+const MAX_NAME_CHARS: usize = 32;
+pub const DEFAULT_NAME: &str = "Друг";
+
+/// Код для пересылки: приставка, base32 и контрольная сумма.
+pub fn seal(prefix: &str, data: &[u8]) -> String {
+    let sum = blake3::hash(data);
+    let all = [data, &sum.as_bytes()[..4]].concat();
+    format!("{prefix}{}", BASE32_NOPAD.encode(&all))
+}
+
+/// Находит код и внутри целого сообщения, которое переслал друг.
+pub fn unseal(prefix: &str, text: &str) -> Result<Vec<u8>> {
+    let text = text.to_ascii_uppercase();
+    let (_, rest) = text
+        .split_once(prefix)
+        .with_context(|| format!("код должен начинаться с {prefix}"))?;
+    let body: String = rest
+        .chars()
+        .take_while(|c| matches!(c, 'A'..='Z' | '2'..='7'))
+        .collect();
+    let mut b = BASE32_NOPAD
+        .decode(body.as_bytes())
+        .ok()
+        .context("код скопирован не полностью")?;
+    let (data, sum) = b
+        .split_last_chunk::<4>()
+        .context("код скопирован не полностью")?;
+    ensure!(
+        blake3::hash(data).as_bytes()[..4] == *sum,
+        "код скопирован не полностью или с ошибкой"
+    );
+    b.truncate(b.len() - 4);
+    Ok(b)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ClientConfig {
+    /// Пароль здесь не хранится: он в хранилище паролей Windows или в переменной окружения.
+    Qbittorrent { url: String, user: String },
+    /// Порт и раздачи читаются из файлов µTorrent в этой папке.
+    Utorrent { dir: PathBuf },
+    /// Клиент без API: известны только порт раздачи и список info_hash.
+    Manual { port: u16, hashes: Vec<String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Friend {
+    pub id: EndpointId,
+    pub name: String,
+    /// Номер друга. Из него получается отдельный локальный адрес 127.77.0.<slot>.
+    pub slot: u8,
+    /// Секрет чужого приглашения, пока оно не подтверждено.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<InviteSecret>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Invite {
+    secret_hash: String,
+    expires: u64,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct State {
+    /// Как меня видят друзья.
+    #[serde(default)]
+    pub name: String,
+    /// Включать ускорение при запуске программы с окном.
+    #[serde(default)]
+    pub enabled: bool,
+    pub client: Option<ClientConfig>,
+    #[serde(default)]
+    pub friends: Vec<Friend>,
+    #[serde(default)]
+    invites: Vec<Invite>,
+    #[serde(default)]
+    pub relays: Vec<Relay>,
+}
+
+impl State {
+    pub fn friend(&self, id: EndpointId) -> Option<&Friend> {
+        self.friends.iter().find(|f| f.id == id)
+    }
+
+    pub fn add_friend(
+        &mut self,
+        id: EndpointId,
+        name: &str,
+        pending: Option<InviteSecret>,
+    ) -> Result<()> {
+        let name = clean_name(name);
+        if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
+            f.pending = pending;
+            return Ok(());
+        }
+        let slot = (2..=254)
+            .find(|s| self.friends.iter().all(|f| f.slot != *s))
+            .context("слишком много друзей")?;
+        let name = self.unique_name(id, &name);
+        self.friends.push(Friend {
+            id,
+            name,
+            slot,
+            pending,
+        });
+        Ok(())
+    }
+
+    fn unique_name(&self, id: EndpointId, name: &str) -> String {
+        let mut unique = name.to_string();
+        let mut n = 2;
+        while self.friends.iter().any(|f| f.id != id && f.name == unique) {
+            unique = format!("{name}-{n}");
+            n += 1;
+        }
+        unique
+    }
+
+    pub fn rename_friend(&mut self, id: EndpointId, name: &str) {
+        let name = self.unique_name(id, &clean_name(name));
+        if let Some(f) = self.friends.iter_mut().find(|f| f.id == id) {
+            f.name = name;
+        }
+    }
+
+    pub fn add_relay(&mut self, relay: Relay) {
+        self.relays.retain(|r| r.url != relay.url);
+        self.relays.push(relay);
+    }
+
+    /// Принимает приглашение: запоминает друга и его relay. `true`: появился новый relay.
+    pub fn join(&mut self, code: InviteCode, me: EndpointId, name: &str, now: u64) -> Result<bool> {
+        ensure!(code.id != me, "это ваше собственное приглашение");
+        ensure!(
+            code.expires > now,
+            "приглашение просрочено, попросите новое"
+        );
+        let known = self.friend(code.id).is_some_and(|f| f.pending.is_none());
+        ensure!(!known, "этот друг уже добавлен");
+        self.add_friend(code.id, name, Some(code.secret))?;
+        let mut added = false;
+        for relay in code.relays {
+            added |= !self.relays.contains(&relay);
+            self.add_relay(relay);
+        }
+        Ok(added)
+    }
+
+    /// Удаляет друга по имени или по полному ключу.
+    pub fn remove_friend(&mut self, who: &str) -> Option<Friend> {
+        let i = self
+            .friends
+            .iter()
+            .position(|f| f.name == who || f.id.to_string() == who)?;
+        Some(self.friends.remove(i))
+    }
+
+    pub fn create_invite(&mut self, me: EndpointId, ttl_secs: u64, now: u64) -> Result<String> {
+        let mut secret = InviteSecret::default();
+        getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
+        let expires = now + ttl_secs;
+        self.invites.retain(|i| i.expires > now);
+        self.invites.push(Invite {
+            secret_hash: hash_secret(&secret),
+            expires,
+        });
+        Ok(InviteCode {
+            id: me,
+            secret,
+            expires,
+            // Без токена друг не сможет связаться с тем, кто сидит на своём relay.
+            relays: self
+                .relays
+                .iter()
+                .take(MAX_INVITE_RELAYS)
+                .cloned()
+                .collect(),
+        }
+        .encode())
+    }
+
+    /// Гасит приглашение. Второй раз тот же секрет не сработает.
+    pub fn redeem_invite(&mut self, secret: &InviteSecret, now: u64) -> bool {
+        self.invites.retain(|i| i.expires > now);
+        let hash = hash_secret(secret);
+        match self.invites.iter().position(|i| i.secret_hash == hash) {
+            Some(i) => {
+                self.invites.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+fn hash_secret(secret: &InviteSecret) -> String {
+    blake3::hash(secret).to_hex().to_string()
+}
+
+/// Имя приходит от другого человека и печатается в консоль, поэтому управляющие символы убираем.
+pub fn clean_name(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " -_.".contains(*c))
+        .take(MAX_NAME_CHARS)
+        .collect();
+    let s = s.trim();
+    if s.is_empty() {
+        DEFAULT_NAME.into()
+    } else {
+        s.into()
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub struct InviteCode {
+    pub id: EndpointId,
+    pub secret: InviteSecret,
+    pub expires: u64,
+    pub relays: Vec<Relay>,
+}
+
+impl InviteCode {
+    pub fn encode(&self) -> String {
+        let mut b = Vec::with_capacity(INVITE_HEAD);
+        b.extend_from_slice(self.id.as_bytes());
+        b.extend_from_slice(&self.secret);
+        b.extend_from_slice(&self.expires.to_le_bytes());
+        for relay in self.relays.iter().map(Relay::to_bytes) {
+            // Имя домена не длиннее 253 байт, но длина занимает два байта, чтобы не проверять сумму с токеном.
+            b.extend_from_slice(&(relay.len() as u16).to_le_bytes());
+            b.extend_from_slice(&relay);
+        }
+        seal(INVITE_PREFIX, &b)
+    }
+
+    pub fn decode(code: &str) -> Result<Self> {
+        let b = unseal(INVITE_PREFIX, code)?;
+        let (head, mut rest) = b
+            .split_at_checked(INVITE_HEAD)
+            .context("код скопирован не полностью")?;
+        let mut relays = vec![];
+        while let Some((len, tail)) = rest.split_first_chunk::<2>() {
+            let (relay, tail) = tail
+                .split_at_checked(u16::from_le_bytes(*len) as usize)
+                .context("код повреждён")?;
+            relays.push(Relay::from_bytes(relay)?);
+            rest = tail;
+        }
+        ensure!(relays.len() <= MAX_INVITE_RELAYS, "код повреждён");
+        Ok(Self {
+            id: EndpointId::from_bytes(head[..32].try_into()?)
+                .ok()
+                .context("неверный ключ в коде")?,
+            secret: head[32..32 + INVITE_SECRET_LEN].try_into()?,
+            expires: u64::from_le_bytes(head[32 + INVITE_SECRET_LEN..].try_into()?),
+            relays,
+        })
+    }
+}
+
+/// Доступ к папке данных. Команды и работающая программа делят её через файловую блокировку.
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn open(dir: PathBuf) -> Result<Self> {
+        fs::create_dir_all(&dir).with_context(|| format!("не создать папку {}", dir.display()))?;
+        Ok(Self { dir })
+    }
+
+    fn lock(&self) -> Result<File> {
+        let f = self.open_lock("state.lock")?;
+        f.lock()?;
+        Ok(f)
+    }
+
+    fn open_lock(&self, name: &str) -> Result<File> {
+        Ok(OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(self.dir.join(name))?)
+    }
+
+    /// Не даёт запустить две копии с одним ключом.
+    pub fn lock_run(&self) -> Result<File> {
+        let f = self.open_lock("run.lock")?;
+        if f.try_lock().is_err() {
+            bail!("программа уже запущена с этой папкой данных");
+        }
+        Ok(f)
+    }
+
+    pub fn secret_key(&self) -> Result<SecretKey> {
+        let _lock = self.lock()?;
+        let path = self.dir.join("device.key");
+        if path.exists() {
+            let bytes: [u8; 32] = fs::read(&path)?
+                .try_into()
+                .ok()
+                .with_context(|| format!("файл ключа {} повреждён", path.display()))?;
+            return Ok(SecretKey::from_bytes(&bytes));
+        }
+        let key = SecretKey::generate();
+        self.write_atomic("device.key", &key.to_bytes())?;
+        Ok(key)
+    }
+
+    pub fn load(&self) -> Result<State> {
+        let _lock = self.lock()?;
+        self.read_state()
+    }
+
+    pub fn update<T>(&self, f: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let _lock = self.lock()?;
+        let mut state = self.read_state()?;
+        let out = f(&mut state)?;
+        self.write_atomic("state.json", &serde_json::to_vec_pretty(&state)?)?;
+        Ok(out)
+    }
+
+    fn read_state(&self) -> Result<State> {
+        let path = self.dir.join("state.json");
+        match fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b)
+                .with_context(|| format!("файл {} повреждён", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn write_atomic(&self, name: &str, data: &[u8]) -> Result<()> {
+        let tmp = self.dir.join(format!("{name}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(tmp, self.dir.join(name))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_works_once() {
+        let mut s = State::default();
+        let me = SecretKey::generate().public();
+        let code = InviteCode::decode(&s.create_invite(me, 60, 1000).unwrap()).unwrap();
+        assert_eq!(code.id, me);
+        assert!(!s.redeem_invite(&[0; INVITE_SECRET_LEN], 1001));
+        assert!(s.redeem_invite(&code.secret, 1001));
+        assert!(!s.redeem_invite(&code.secret, 1001));
+    }
+
+    #[test]
+    fn invite_expires() {
+        let mut s = State::default();
+        let code = s
+            .create_invite(SecretKey::generate().public(), 60, 1000)
+            .unwrap();
+        assert!(!s.redeem_invite(&InviteCode::decode(&code).unwrap().secret, 1060));
+    }
+
+    #[test]
+    fn damaged_code_is_rejected() {
+        let code = State::default()
+            .create_invite(SecretKey::generate().public(), 60, 0)
+            .unwrap();
+        assert!(InviteCode::decode(&code[..code.len() - 8]).is_err());
+        let swapped = if code.as_bytes()[10] == b'A' {
+            "B"
+        } else {
+            "A"
+        };
+        let mut bad = code.clone();
+        bad.replace_range(10..11, swapped);
+        assert!(InviteCode::decode(&bad).is_err());
+        assert!(InviteCode::decode("привет").is_err());
+        assert!(InviteCode::decode(&code.to_lowercase()).is_ok());
+    }
+
+    #[test]
+    fn invite_carries_relay_and_is_found_in_message() {
+        let relay = Relay::create("myrelay.duckdns.org").unwrap();
+        let mut host = State::default();
+        host.add_relay(relay.clone());
+        let (me, friend) = (
+            SecretKey::generate().public(),
+            SecretKey::generate().public(),
+        );
+        let code = host.create_invite(me, 60, 1000).unwrap();
+        let text = format!("Привет! Вот код:\n{code}\nПока");
+
+        let mut guest = State::default();
+        let mut join = |id, now| guest.join(InviteCode::decode(&text).unwrap(), id, "Друг", now);
+        assert!(join(me, 1001).is_err(), "своё приглашение");
+        assert!(join(friend, 1060).is_err(), "просрочено");
+        assert!(join(friend, 1001).unwrap(), "relay новый");
+        assert!(!join(friend, 1001).unwrap(), "relay уже есть");
+        assert_eq!(guest.relays, [relay]);
+        guest.friends[0].pending = None;
+        assert!(
+            guest
+                .join(InviteCode::decode(&text).unwrap(), friend, "x", 1001)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn names_are_cleaned_and_unique() {
+        assert_eq!(clean_name("\x1b[31mAlex\n"), "31mAlex");
+        assert_eq!(clean_name("\x07"), DEFAULT_NAME);
+        let mut s = State::default();
+        for _ in 0..2 {
+            s.add_friend(SecretKey::generate().public(), "Alex", None)
+                .unwrap();
+        }
+        assert_eq!(s.friends[1].name, "Alex-2");
+        assert_ne!(s.friends[0].slot, s.friends[1].slot);
+        assert!(s.remove_friend("Alex").is_some());
+        assert_eq!(s.friends.len(), 1);
+    }
+}

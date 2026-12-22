@@ -1,0 +1,43 @@
+[workspace]
+members = ["app"]
+
+[workspace.package]
+version = "0.2.0"
+edition = "2024"
+
+[package]
+name = "torrentspeedy"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+
+# Окно собирается как TorrentSpeedy.exe, поэтому у консольной программы другое имя.
+[[bin]]
+name = "torrentspeedy-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+clap = { version = "4.6.10", features = ["derive"] }
+data-encoding = "2.11.1"
+getrandom = "0.4.4"
+iroh = "1.7"
+keyring = { version = "3.6.3", features = ["windows-native"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "cookies"] }
+ring = "0.17.14"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "signal", "sync"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.101"
+
+# С полными отладочными данными папка target вырастала до 13 ГБ.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.release]
+strip = true

@@ -1,0 +1,914 @@
+//! Соединения с друзьями через iroh: приглашения, сверка раздач и туннель.
+
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use iroh::{
+    Endpoint, EndpointId, TransportAddr,
+    endpoint::{Connection, ConnectionError, RecvStream, SendStream, Side},
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::{TcpListener, TcpSocket, TcpStream},
+    sync::watch,
+    time::{Instant, MissedTickBehavior, interval, sleep, timeout},
+};
+
+use serde::Serialize;
+
+use crate::{
+    client::{Snapshot, TorrentClient},
+    relay::Relay,
+    say,
+    state::{DEFAULT_NAME, Friend, INVITE_SECRET_LEN, Store, clean_name, now},
+};
+
+pub const PEER_ALPN: &[u8] = b"torrentspeedy/peer/1";
+pub const INVITE_ALPN: &[u8] = b"torrentspeedy/invite/1";
+
+const STREAM_TUNNEL: u8 = 0;
+const STREAM_SYNC: u8 = 1;
+
+const TAG_LEN: usize = 16;
+type Tag = [u8; TAG_LEN];
+const MAX_TORRENTS: usize = 20_000;
+/// Имя до 32 символов, в UTF-8 это не больше 128 байт.
+const MAX_NAME_BYTES: usize = 128;
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(15);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const REDIAL_DELAY: Duration = Duration::from_secs(3);
+/// Друг удалил нас: звонить часто незачем.
+const DENIED_DELAY: Duration = Duration::from_secs(60);
+const POLL: Duration = Duration::from_secs(2);
+const SYNC_EVERY: Duration = Duration::from_secs(10);
+/// Сколько ждать прямого пути, прежде чем пустить торрент через relay.
+const SETTLE: Duration = Duration::from_secs(10);
+const FIRST_PORT: u16 = 50001;
+
+const CODE_BYE: u32 = 0;
+const CODE_DENIED: u32 = 1;
+const CODE_REPLACED: u32 = 2;
+
+struct Session {
+    conn: Connection,
+    since: Instant,
+    /// Звонило устройство с меньшим ключом. Из двух встречных соединений остаётся это.
+    preferred: bool,
+}
+
+/// Обмен с одним другом. Не сбрасывается при переподключении.
+#[derive(Default)]
+struct Traffic {
+    tunnels: AtomicUsize,
+    common: AtomicUsize,
+    down: AtomicU64,
+    up: AtomicU64,
+    /// Есть общие раздачи, но ни один из двух клиентов не умеет добавлять пиров.
+    nobody_adds: AtomicBool,
+    /// Друг удалил нас из своего списка.
+    denied: AtomicBool,
+}
+
+#[derive(Debug, Default, Clone, Serialize)]
+pub struct FriendStatus {
+    pub online: bool,
+    /// `direct`, `relay` или `choosing`.
+    pub path: &'static str,
+    pub relay: String,
+    pub common: usize,
+    pub tunnels: usize,
+    pub down: u64,
+    pub up: u64,
+    pub nobody_adds: bool,
+    pub denied: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RelayState {
+    #[default]
+    Connecting,
+    Own,
+    /// Свой не отвечает, временно работают публичные.
+    Fallback,
+    Denied,
+}
+
+pub struct Node {
+    pub endpoint: Endpoint,
+    store: Store,
+    client: TorrentClient,
+    client_error: Mutex<Option<String>>,
+    relay_state: Mutex<RelayState>,
+    traffic: Mutex<HashMap<EndpointId, Arc<Traffic>>>,
+    /// Новости для окна программы, каждая показывается один раз.
+    notices: Mutex<Vec<String>>,
+    snapshot: watch::Sender<Snapshot>,
+    sessions: Mutex<HashMap<EndpointId, Session>>,
+    dialing: Mutex<HashSet<EndpointId>>,
+}
+
+impl Node {
+    pub fn new(endpoint: Endpoint, store: Store, client: TorrentClient) -> Arc<Self> {
+        Arc::new(Self {
+            endpoint,
+            store,
+            client,
+            client_error: Mutex::new(Some("подключаюсь к торрент-клиенту".into())),
+            relay_state: Mutex::default(),
+            traffic: Mutex::default(),
+            notices: Mutex::default(),
+            snapshot: watch::Sender::new(Snapshot::default()),
+            sessions: Mutex::default(),
+            dialing: Mutex::default(),
+        })
+    }
+
+    /// Работает, пока его не отменят.
+    pub async fn run(self: Arc<Self>) {
+        tokio::join!(
+            self.clone().accept_loop(),
+            self.clone().dial_loop(),
+            self.poll_client()
+        );
+    }
+
+    pub async fn shutdown(&self) {
+        let sessions: Vec<_> = self.sessions.lock().unwrap().drain().collect();
+        for (_, s) in sessions {
+            s.conn.close(CODE_BYE.into(), b"bye");
+        }
+        self.endpoint.close().await;
+    }
+
+    /// Почему клиент недоступен или сколько в нём подходящих раздач.
+    pub fn client_status(&self) -> std::result::Result<usize, String> {
+        match &*self.client_error.lock().unwrap() {
+            Some(e) => Err(e.clone()),
+            None => Ok(self.snapshot.borrow().hashes.len()),
+        }
+    }
+
+    pub fn friend_status(&self, id: EndpointId) -> FriendStatus {
+        let mut status = FriendStatus::default();
+        if let Some(t) = self.traffic.lock().unwrap().get(&id) {
+            status.common = t.common.load(Ordering::Relaxed);
+            status.tunnels = t.tunnels.load(Ordering::Relaxed);
+            status.down = t.down.load(Ordering::Relaxed);
+            status.up = t.up.load(Ordering::Relaxed);
+            status.nobody_adds = t.nobody_adds.load(Ordering::Relaxed);
+            status.denied = t.denied.load(Ordering::Relaxed);
+        }
+        if let Some(s) = self.sessions.lock().unwrap().get(&id) {
+            status.online = true;
+            (status.path, status.relay) = match selected_path(&s.conn) {
+                Some(TransportAddr::Relay(u)) => ("relay", u.host_str().unwrap_or_default().into()),
+                Some(_) => ("direct", String::new()),
+                None => ("choosing", String::new()),
+            };
+        }
+        status
+    }
+
+    fn traffic(&self, id: EndpointId) -> Arc<Traffic> {
+        self.traffic.lock().unwrap().entry(id).or_default().clone()
+    }
+
+    pub fn relay_state(&self) -> RelayState {
+        *self.relay_state.lock().unwrap()
+    }
+
+    pub fn set_relay_state(&self, state: RelayState) {
+        *self.relay_state.lock().unwrap() = state;
+    }
+
+    pub fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notices.lock().unwrap())
+    }
+
+    fn notice(&self, text: String) {
+        say!("{text}");
+        self.notices.lock().unwrap().push(text);
+    }
+
+    fn my_name(&self) -> String {
+        clean_name(&self.store.load().unwrap_or_default().name)
+    }
+
+    /// Переподключает друзей, с которыми связь идёт через чужой relay.
+    pub fn leave_other_relays(&self, own: &[Relay]) {
+        for Session { conn, .. } in self.sessions.lock().unwrap().values() {
+            if let Some(TransportAddr::Relay(url)) = selected_path(conn)
+                && own.iter().all(|r| r.url != url)
+            {
+                conn.close(CODE_REPLACED.into(), b"relay changed");
+            }
+        }
+    }
+
+    async fn poll_client(&self) {
+        loop {
+            // При ошибке снимок пустой: без сведений о клиенте ничего не сверяем и не пускаем.
+            let (snap, error) = match self.client.snapshot().await {
+                Ok(s) => (s, None),
+                Err(e) => (Snapshot::default(), Some(format!("{e:#}"))),
+            };
+            let old = std::mem::replace(&mut *self.client_error.lock().unwrap(), error.clone());
+            if old != error {
+                say!("Клиент: {}", error.as_deref().unwrap_or("отвечает"));
+            }
+            self.snapshot.send_if_modified(|old| {
+                let changed = *old != snap;
+                *old = snap;
+                changed
+            });
+            sleep(SYNC_EVERY / 2).await;
+        }
+    }
+
+    async fn accept_loop(self: Arc<Self>) {
+        while let Some(incoming) = self.endpoint.accept().await {
+            let node = self.clone();
+            tokio::spawn(async move {
+                let Ok(Ok(conn)) = timeout(STEP_TIMEOUT, async { incoming.await }).await else {
+                    return;
+                };
+                if let Err(e) = node.handle_incoming(conn).await {
+                    say!("Входящее соединение отклонено: {e:#}");
+                }
+            });
+        }
+    }
+
+    async fn handle_incoming(self: Arc<Self>, conn: Connection) -> Result<()> {
+        let id = conn.remote_id();
+        if conn.alpn() == INVITE_ALPN {
+            return self.accept_invite(conn).await;
+        }
+        // Проверка по списку друзей стоит до любых данных в обе стороны.
+        let Some(friend) = self.store.load()?.friend(id).cloned() else {
+            conn.close(CODE_DENIED.into(), b"denied");
+            bail!("ключа {} нет среди друзей", id.fmt_short());
+        };
+        self.session(conn, friend).await;
+        Ok(())
+    }
+
+    // ---- приглашения ----
+
+    async fn accept_invite(&self, conn: Connection) -> Result<()> {
+        let id = conn.remote_id();
+        let (mut send, mut recv) = timeout(STEP_TIMEOUT, conn.accept_bi()).await??;
+        let msg = timeout(STEP_TIMEOUT, recv.read_to_end(INVITE_SECRET_LEN + 256)).await??;
+        ensure!(msg.len() >= INVITE_SECRET_LEN, "неверное приглашение");
+        let (secret, name) = msg.split_at(INVITE_SECRET_LEN);
+        let secret = secret.try_into()?;
+        let name = clean_name(&String::from_utf8_lossy(name));
+
+        let accepted = self.store.update(|s| {
+            // Уже друг: наш прошлый ответ не дошёл, подтверждаем ещё раз.
+            if s.friend(id).is_some_and(|f| f.pending.is_none()) {
+                return Ok(true);
+            }
+            if !s.redeem_invite(&secret, now()) {
+                return Ok(false);
+            }
+            s.add_friend(id, &name, None)?;
+            Ok(true)
+        })?;
+        send.write_all(&[accepted as u8]).await?;
+        if accepted {
+            send.write_all(self.my_name().as_bytes()).await?;
+        }
+        send.finish()?;
+        let _ = timeout(STEP_TIMEOUT, conn.closed()).await;
+        ensure!(
+            accepted,
+            "приглашение неверное, использованное или просроченное"
+        );
+        self.notice(format!("Новый друг: {name}"));
+        Ok(())
+    }
+
+    /// Имя друга, если он принял. `None`: явно отказал. Ошибка: связи не было, можно повторить.
+    async fn use_invite(&self, friend: &Friend) -> Result<Option<String>> {
+        let secret = friend.pending.context("нет приглашения")?;
+        let conn = timeout(DIAL_TIMEOUT, self.endpoint.connect(friend.id, INVITE_ALPN)).await??;
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(&secret).await?;
+        send.write_all(self.my_name().as_bytes()).await?;
+        send.finish()?;
+        let reply = timeout(STEP_TIMEOUT, recv.read_to_end(1 + MAX_NAME_BYTES)).await??;
+        conn.close(CODE_BYE.into(), b"done");
+        match &reply[..] {
+            [1, name @ ..] => Ok(Some(clean_name(&String::from_utf8_lossy(name)))),
+            [0] => Ok(None),
+            _ => bail!("непонятный ответ на приглашение"),
+        }
+    }
+
+    // ---- исходящие соединения ----
+
+    async fn dial_loop(self: Arc<Self>) {
+        loop {
+            match self.store.load() {
+                Ok(state) => {
+                    for f in state.friends {
+                        // Звонят обе стороны: после перезапуска друга не нужно ждать, пока
+                        // вторая сторона заметит обрыв.
+                        if f.id != self.endpoint.id()
+                            && !self.sessions.lock().unwrap().contains_key(&f.id)
+                            && self.dialing.lock().unwrap().insert(f.id)
+                        {
+                            let node = self.clone();
+                            tokio::spawn(async move {
+                                let id = f.id;
+                                node.clone().dial(f).await;
+                                let denied = node.traffic(id).denied.load(Ordering::Relaxed);
+                                sleep(if denied { DENIED_DELAY } else { REDIAL_DELAY }).await;
+                                node.dialing.lock().unwrap().remove(&id);
+                            });
+                        }
+                    }
+                }
+                Err(e) => say!("Не прочитать список друзей: {e:#}"),
+            }
+            sleep(POLL).await;
+        }
+    }
+
+    async fn dial(self: Arc<Self>, mut friend: Friend) {
+        if friend.pending.is_some() {
+            match self.use_invite(&friend).await {
+                Ok(Some(name)) => {
+                    let saved = self.store.update(|s| {
+                        // Имя, которое пользователь дал другу сам, не меняем.
+                        let rest = friend.name.strip_prefix(DEFAULT_NAME);
+                        if rest.is_some_and(|r| r.is_empty() || r.starts_with('-')) {
+                            s.rename_friend(friend.id, &name);
+                        }
+                        let f = s.friends.iter_mut().find(|f| f.id == friend.id);
+                        let f = f.context("друг уже удалён")?;
+                        f.pending = None;
+                        Ok(f.clone())
+                    });
+                    match saved {
+                        Ok(f) => friend = f,
+                        Err(e) => return say!("Не сохранить друга: {e:#}"),
+                    }
+                    self.notice(format!("Новый друг: {}", friend.name));
+                }
+                Ok(None) => {
+                    self.notice("Приглашение уже не действует, попросите у друга новое".into());
+                    let _ = self
+                        .store
+                        .update(|s| Ok(s.remove_friend(&friend.id.to_string())));
+                    return;
+                }
+                // Друг пока не в сети, приглашение подождёт.
+                Err(_) => return,
+            }
+        }
+        // Друг не в сети: обычное дело, молча повторим позже.
+        let Ok(Ok(conn)) = timeout(DIAL_TIMEOUT, self.endpoint.connect(friend.id, PEER_ALPN)).await
+        else {
+            return;
+        };
+        // Отказ приходит уже после соединения, поэтому сначала ждём первый ответ.
+        let hello = timeout(STEP_TIMEOUT, self.ask_sync(&conn, &BTreeSet::new())).await;
+        let denied = matches!(
+            conn.close_reason(),
+            Some(ConnectionError::ApplicationClosed(c)) if c.error_code == CODE_DENIED.into()
+        );
+        let before = self
+            .traffic(friend.id)
+            .denied
+            .swap(denied, Ordering::Relaxed);
+        if denied && !before {
+            say!("{}: удалил нас из друзей", friend.name);
+        }
+        if matches!(hello, Ok(Ok(_))) {
+            self.session(conn, friend).await;
+        }
+    }
+
+    // ---- сессия с другом ----
+
+    async fn session(self: &Arc<Self>, conn: Connection, friend: Friend) {
+        let i_dialed = conn.side() == Side::Client;
+        let preferred = i_dialed == (self.endpoint.id() < friend.id);
+        let old = {
+            let mut sessions = self.sessions.lock().unwrap();
+            // Встречный звонок в ту же минуту лишний, а позже он значит, что друг перезапустился.
+            let duplicate = sessions
+                .get(&friend.id)
+                .is_some_and(|s| s.preferred && !preferred && s.since.elapsed() < STEP_TIMEOUT);
+            if duplicate {
+                conn.close(CODE_REPLACED.into(), b"duplicate");
+                return;
+            }
+            sessions.insert(
+                friend.id,
+                Session {
+                    conn: conn.clone(),
+                    since: Instant::now(),
+                    preferred,
+                },
+            )
+        };
+        match old {
+            Some(old) => old.conn.close(CODE_REPLACED.into(), b"replaced"),
+            None => say!("{}: на связи", friend.name),
+        }
+        let reason = match self.serve(&conn, &friend).await {
+            Ok(()) => "соединение закрыто".to_string(),
+            Err(e) => format!("{e:#}"),
+        };
+        conn.close(CODE_BYE.into(), b"bye");
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions
+            .get(&friend.id)
+            .is_some_and(|c| c.conn.stable_id() == conn.stable_id())
+        {
+            sessions.remove(&friend.id);
+            say!("{}: не в сети ({reason})", friend.name);
+        }
+    }
+
+    async fn serve(self: &Arc<Self>, conn: &Connection, friend: &Friend) -> Result<()> {
+        let mut snapshot = self.snapshot.subscribe();
+        let addr = friend_addr(&snapshot.borrow_and_update(), friend.slot);
+        let ip = *addr.ip();
+        // Постоянный порт удобнее клиенту; если он занят, подойдёт любой.
+        let listener = match TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind((ip, 0))
+                .await
+                .context("не открыть локальный порт")?,
+        };
+        let client_moved = async {
+            loop {
+                snapshot.changed().await?;
+                let now = friend_addr(&snapshot.borrow_and_update(), friend.slot);
+                ensure!(now == addr, "у торрент-клиента сменился сетевой адрес");
+            }
+        };
+        let local = listener.local_addr()?;
+        let traffic = self.traffic(friend.id);
+        tokio::select! {
+            r = self.accept_streams(conn, ip, &traffic) => r,
+            r = accept_local(conn, listener, &traffic) => r,
+            r = self.watch_friend(friend) => r,
+            r = client_moved => r,
+            r = self.sync_loop(conn, friend, local, &traffic) => r,
+        }
+    }
+
+    async fn watch_friend(&self, friend: &Friend) -> Result<()> {
+        loop {
+            sleep(POLL).await;
+            ensure!(
+                self.store.load()?.friend(friend.id).is_some(),
+                "удалён из друзей"
+            );
+        }
+    }
+
+    async fn accept_streams(
+        self: &Arc<Self>,
+        conn: &Connection,
+        ip: Ipv4Addr,
+        traffic: &Arc<Traffic>,
+    ) -> Result<()> {
+        loop {
+            let (send, mut recv) = conn.accept_bi().await?;
+            let (node, traffic) = (self.clone(), traffic.clone());
+            tokio::spawn(async move {
+                let mut kind = [0u8];
+                if !matches!(
+                    timeout(STEP_TIMEOUT, recv.read_exact(&mut kind)).await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+                let _ = match kind[0] {
+                    STREAM_TUNNEL => node.tunnel_to_client(send, recv, ip, traffic).await,
+                    STREAM_SYNC => node.answer_sync(send, recv).await,
+                    _ => Ok(()),
+                };
+            });
+        }
+    }
+
+    /// Адрес назначения друг не передаёт: это всегда порт раздачи нашего клиента.
+    async fn tunnel_to_client(
+        &self,
+        send: SendStream,
+        recv: RecvStream,
+        ip: Ipv4Addr,
+        traffic: Arc<Traffic>,
+    ) -> Result<()> {
+        let listen = self.snapshot.borrow().listen;
+        let target = SocketAddr::V4(listen.context("порт раздачи неизвестен")?);
+        // Свой исходящий адрес на каждого друга: клиент видит разные IP.
+        let socket = TcpSocket::new_v4()?;
+        let tcp = match socket.bind((ip, 0).into()) {
+            Ok(()) => timeout(STEP_TIMEOUT, socket.connect(target)).await??,
+            Err(_) => timeout(STEP_TIMEOUT, TcpStream::connect(target)).await??,
+        };
+        pipe(tcp, send, recv, &traffic).await;
+        Ok(())
+    }
+
+    // ---- сверка раздач ----
+
+    async fn sync_loop(
+        &self,
+        conn: &Connection,
+        friend: &Friend,
+        local: SocketAddr,
+        traffic: &Traffic,
+    ) -> Result<()> {
+        let mut snapshot = self.snapshot.subscribe();
+        let mut tick = interval(SYNC_EVERY);
+        tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut last = String::new();
+        let started = Instant::now();
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                r = snapshot.changed() => r?,
+            }
+            let mine = snapshot.borrow_and_update().hashes.clone();
+            let (common, friend_adds) = timeout(STEP_TIMEOUT, self.ask_sync(conn, &mine))
+                .await
+                .context("друг не отвечает")??;
+
+            // Пира добавляет одна сторона: два встречных соединения клиенты всё равно закроют.
+            let i_add =
+                self.client.can_add_peers() && (!friend_adds || self.endpoint.id() < friend.id);
+            // Соединение, начатое через медленный relay, остаётся медленным и на прямом пути.
+            let on_relay = !matches!(selected_path(conn), Some(p) if p.is_ip());
+            let settling = on_relay && started.elapsed() < SETTLE;
+            if settling {
+                tick.reset_after(Duration::from_secs(1));
+            }
+            if i_add
+                && !settling
+                && !common.is_empty()
+                && let Err(e) = self.client.ensure_peer(&common, local).await
+            {
+                say!("{}: не добавить пира: {e:#}", friend.name);
+            }
+            let nobody = !common.is_empty() && !friend_adds && !self.client.can_add_peers();
+            traffic.nobody_adds.store(nobody, Ordering::Relaxed);
+            traffic.common.store(common.len(), Ordering::Relaxed);
+
+            let mb = |n: &AtomicU64| n.load(Ordering::Relaxed) as f64 / 1e6;
+            let line = format!(
+                "{}: {}, общих раздач {}, соединений {}, от друга {:.1} МБ, другу {:.1} МБ",
+                friend.name,
+                path_name(conn),
+                common.len(),
+                traffic.tunnels.load(Ordering::Relaxed),
+                mb(&traffic.down),
+                mb(&traffic.up),
+            );
+            if line != last {
+                say!("{line}");
+                last = line;
+            }
+        }
+    }
+
+    /// Отправляет не сами info_hash, а метки с одноразовым ключом:
+    /// друг узнаёт только те раздачи, которые есть и у него.
+    async fn ask_sync(
+        &self,
+        conn: &Connection,
+        mine: &BTreeSet<String>,
+    ) -> Result<(BTreeSet<String>, bool)> {
+        let mut nonce = [0u8; 32];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
+        let tags = tag_all(&nonce, mine);
+        let mut msg = vec![STREAM_SYNC];
+        msg.extend_from_slice(&nonce);
+        tags.keys().for_each(|t| msg.extend_from_slice(t));
+
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(&msg).await?;
+        send.finish()?;
+        let reply = recv.read_to_end(1 + MAX_TORRENTS * TAG_LEN).await?;
+        let (can_add, matched) = reply.split_first().context("пустой ответ")?;
+        let common = parse_tags(matched)?
+            .iter()
+            .filter_map(|t| tags.get(t).cloned())
+            .collect();
+        Ok((common, *can_add == 1))
+    }
+
+    async fn answer_sync(&self, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
+        let msg = timeout(STEP_TIMEOUT, recv.read_to_end(32 + MAX_TORRENTS * TAG_LEN)).await??;
+        ensure!(msg.len() >= 32, "короткий запрос");
+        let (nonce, theirs) = msg.split_at(32);
+        let mine = self.snapshot.borrow().hashes.clone();
+        let mine = tag_all(nonce.try_into()?, &mine);
+        let mut reply = vec![self.client.can_add_peers() as u8];
+        for t in parse_tags(theirs)?.iter().filter(|t| mine.contains_key(*t)) {
+            reply.extend_from_slice(t);
+        }
+        send.write_all(&reply).await?;
+        send.finish()?;
+        Ok(())
+    }
+}
+
+fn tag_all(nonce: &[u8; 32], hashes: &BTreeSet<String>) -> HashMap<Tag, String> {
+    hashes
+        .iter()
+        .take(MAX_TORRENTS)
+        .map(|h| {
+            let full = blake3::keyed_hash(nonce, h.as_bytes());
+            (
+                full.as_bytes()[..TAG_LEN]
+                    .try_into()
+                    .expect("16 из 32 байт"),
+                h.clone(),
+            )
+        })
+        .collect()
+}
+
+fn parse_tags(b: &[u8]) -> Result<HashSet<Tag>> {
+    ensure!(b.len().is_multiple_of(TAG_LEN), "неверная длина списка");
+    Ok(b.as_chunks::<TAG_LEN>().0.iter().copied().collect())
+}
+
+/// Наш клиент подключился к локальному адресу друга: ведём соединение в туннель.
+async fn accept_local(
+    conn: &Connection,
+    listener: TcpListener,
+    traffic: &Arc<Traffic>,
+) -> Result<()> {
+    loop {
+        let (tcp, from) = listener.accept().await?;
+        // Адрес VPN-интерфейса может быть виден снаружи, пускаем только этот компьютер.
+        if !from.ip().is_loopback() && from.ip() != listener.local_addr()?.ip() {
+            continue;
+        }
+        let (conn, traffic) = (conn.clone(), traffic.clone());
+        tokio::spawn(async move {
+            let Ok(Ok((mut send, recv))) = timeout(STEP_TIMEOUT, conn.open_bi()).await else {
+                return;
+            };
+            if send.write_all(&[STREAM_TUNNEL]).await.is_ok() {
+                pipe(tcp, send, recv, &traffic).await;
+            }
+        });
+    }
+}
+
+async fn pipe(tcp: TcpStream, send: SendStream, recv: RecvStream, traffic: &Traffic) {
+    let _ = tcp.set_nodelay(true);
+    traffic.tunnels.fetch_add(1, Ordering::Relaxed);
+    let (from_client, to_client) = tcp.into_split();
+    let _ = tokio::try_join!(
+        copy_counted(from_client, send, &traffic.up),
+        copy_counted(recv, to_client, &traffic.down)
+    );
+    traffic.tunnels.fetch_sub(1, Ordering::Relaxed);
+}
+
+async fn copy_counted(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    count: &AtomicU64,
+) -> std::io::Result<()> {
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        let n = from.read(&mut buf).await?;
+        if n == 0 {
+            return to.shutdown().await;
+        }
+        to.write_all(&buf[..n]).await?;
+        count.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+fn selected_path(conn: &Connection) -> Option<TransportAddr> {
+    let paths = conn.paths();
+    paths
+        .iter()
+        .find(|p| p.is_selected())
+        .map(|p| p.remote_addr().clone())
+}
+
+fn path_name(conn: &Connection) -> String {
+    match selected_path(conn) {
+        Some(TransportAddr::Relay(url)) => {
+            format!("через relay {}", url.host_str().unwrap_or_default())
+        }
+        Some(_) => "напрямую".into(),
+        None => "путь выбирается".into(),
+    }
+}
+
+/// Где ждать подключений нашего клиента к другу и откуда самим подключаться к клиенту.
+/// Обычно это отдельный 127.77.0.N, но клиент, привязанный к VPN, до 127.* не достаёт.
+fn friend_addr(snapshot: &Snapshot, slot: u8) -> SocketAddrV4 {
+    match snapshot.listen {
+        Some(a) if !a.ip().is_loopback() => SocketAddrV4::new(*a.ip(), FIRST_PORT + slot as u16),
+        _ => SocketAddrV4::new(Ipv4Addr::new(127, 77, 0, slot), FIRST_PORT),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ClientConfig, InviteCode, State};
+    use iroh::{
+        EndpointAddr, RelayMode, SecretKey, address_lookup::memory::MemoryLookup, endpoint::presets,
+    };
+
+    const HASH: &str = "abcdef0123456789abcdef0123456789abcdef01";
+    const OTHER: &str = "0000000000000000000000000000000000000000";
+
+    async fn endpoint(lookup: &MemoryLookup) -> Endpoint {
+        let ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::generate())
+            .address_lookup(lookup.clone())
+            .alpns(vec![PEER_ALPN.to_vec(), INVITE_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let addrs = ep.bound_sockets().into_iter().filter(|a| a.is_ipv4());
+        lookup.add_endpoint_info(addrs.fold(EndpointAddr::new(ep.id()), |a, s| a.with_ip_addr(s)));
+        ep
+    }
+
+    fn store(ep: &Endpoint) -> Store {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-data");
+        Store::open(std::path::Path::new(dir).join(ep.id().to_string())).unwrap()
+    }
+
+    fn node(ep: Endpoint, store: &Store, port: u16) -> Arc<Node> {
+        let config = ClientConfig::Manual {
+            port,
+            hashes: vec![HASH.into()],
+        };
+        let client = TorrentClient::new(&config).unwrap();
+        let node = Node::new(ep, store.clone(), client);
+        tokio::spawn(node.clone().run());
+        node
+    }
+
+    async fn until(store: &Store, ok: impl Fn(&State) -> bool) {
+        timeout(Duration::from_secs(20), async {
+            while !ok(&store.load().unwrap()) {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("состояние не наступило вовремя");
+    }
+
+    /// Вместо торрент-клиента: возвращает то, что прислали, и считает соединения.
+    async fn echo() -> (u16, Arc<AtomicUsize>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (port, count) = (
+            l.local_addr().unwrap().port(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let c = count.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let c = c.clone();
+                tokio::spawn(async move {
+                    // Пустые соединения это проверка, что клиент запущен.
+                    if s.peek(&mut [0]).await.is_ok_and(|n| n > 0) {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let (mut r, mut w) = s.split();
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+            }
+        });
+        (port, count)
+    }
+
+    async fn try_tunnel(conn: &Connection) -> Result<Vec<u8>> {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        send.write_all(&[STREAM_TUNNEL]).await?;
+        send.write_all(b"hello").await?;
+        send.finish()?;
+        Ok(timeout(STEP_TIMEOUT, recv.read_to_end(100)).await??)
+    }
+
+    #[tokio::test]
+    async fn stranger_gets_nothing_and_removed_friend_is_cut_off() {
+        let lookup = MemoryLookup::new();
+        let (port, hits) = echo().await;
+        let (host, guest) = (endpoint(&lookup).await, endpoint(&lookup).await);
+        let (host_id, st) = (host.id(), store(&host));
+        let _node = node(host, &st, port);
+
+        let conn = guest.connect(host_id, PEER_ALPN).await.unwrap();
+        assert!(!matches!(try_tunnel(&conn).await, Ok(b) if !b.is_empty()));
+        conn.closed().await;
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Чужой секрет приглашения тоже не помогает.
+        let conn = guest.connect(host_id, INVITE_ALPN).await.unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(&[7; INVITE_SECRET_LEN]).await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(1).await.unwrap(), [0]);
+        conn.close(CODE_BYE.into(), b"");
+        assert!(st.load().unwrap().friends.is_empty());
+
+        st.update(|s| s.add_friend(guest.id(), "guest", None))
+            .unwrap();
+        let conn = guest.connect(host_id, PEER_ALPN).await.unwrap();
+        assert_eq!(try_tunnel(&conn).await.unwrap(), b"hello");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        st.update(|s| Ok(s.remove_friend("guest"))).unwrap();
+        timeout(POLL * 3, conn.closed())
+            .await
+            .expect("удалённый друг остался на связи");
+    }
+
+    #[tokio::test]
+    async fn invite_then_sync_then_tunnel() {
+        let lookup = MemoryLookup::new();
+        let (port, _) = echo().await;
+        let (a, b) = (endpoint(&lookup).await, endpoint(&lookup).await);
+        let (a_id, b_id, sa, sb) = (a.id(), b.id(), store(&a), store(&b));
+        let code = sa.update(|s| s.create_invite(a_id, 60, now())).unwrap();
+        let code = InviteCode::decode(&code).unwrap();
+        // Отдельный номер, чтобы не делить локальный адрес с соседними тестами.
+        const SLOT: u8 = 77;
+        sb.update(|s| {
+            s.add_friend(code.id, "a", Some(code.secret))?;
+            s.friends[0].slot = SLOT;
+            Ok(())
+        })
+        .unwrap();
+        let (na, nb) = (node(a, &sa, port), node(b, &sb, port));
+
+        until(&sa, |s| s.friend(b_id).is_some()).await;
+        until(&sb, |s| s.friend(a_id).is_some_and(|f| f.pending.is_none())).await;
+        assert!(
+            !sa.update(|s| Ok(s.redeem_invite(&code.secret, now())))
+                .unwrap()
+        );
+
+        let conn = timeout(Duration::from_secs(30), async {
+            loop {
+                let conn = nb
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&a_id)
+                    .map(|s| s.conn.clone());
+                if let Some(c) = conn {
+                    break c;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("сессия не установилась");
+        assert!(na.snapshot.borrow().listen.is_some());
+
+        let mine = BTreeSet::from([HASH.to_string(), OTHER.to_string()]);
+        let (common, can_add) = nb.ask_sync(&conn, &mine).await.unwrap();
+        assert_eq!(common, BTreeSet::from([HASH.to_string()]));
+        assert!(!can_add);
+
+        // Локальный адрес друга ведёт в его клиент.
+        let mut tcp = TcpStream::connect((Ipv4Addr::new(127, 77, 0, SLOT), FIRST_PORT))
+            .await
+            .unwrap();
+        tcp.write_all(b"ping").await.unwrap();
+        let mut buf = [0; 4];
+        timeout(STEP_TIMEOUT, tcp.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+    }
+}

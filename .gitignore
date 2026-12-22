@@ -1,0 +1,8 @@
+/target
+# Содержит токен relay
+/relay-setup.sh
+/dist
+/app/gen
+# Адреса серверов и доступы
+CLAUDE.local.md
+.claude/
