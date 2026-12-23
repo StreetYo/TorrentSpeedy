@@ -93,6 +93,8 @@
     <h2>Друзья</h2>
     <ul id="list"></ul>
     <p id="empty">Здесь появятся друзья. Пригласите друга или вставьте код, который он прислал.</p>
+    <h2 id="loaders-title">Загрузка через сервер</h2>
+    <ul id="loaders"></ul>
   </section>
 
   <div class="buttons" id="actions">
@@ -115,6 +117,29 @@
     <button class="primary" id="server-install">Установить свой</button>
   </div>
   <div class="buttons"><button class="plain" id="servers-back">Назад</button></div>
+</main>
+
+<main id="loader" hidden>
+  <h1>Загрузка через сервер</h1>
+  <p class="note" id="loader-note"></p>
+  <p class="error" id="loader-error" role="alert"></p>
+  <section>
+    <h2>Качает сервер</h2>
+    <ul id="jobs"></ul>
+    <p class="none" id="jobs-none">Пока ничего. Выберите раздачу ниже.</p>
+  </section>
+  <section>
+    <h2>Ваши незаконченные раздачи</h2>
+    <ul id="torrents"></ul>
+    <p class="none" id="torrents-none"></p>
+  </section>
+  <section id="access">
+    <h2>Кто может качать</h2>
+    <ul id="people"></ul>
+    <p class="none" id="people-none">Сначала добавьте друга.</p>
+    <p class="note" id="access-note"></p>
+  </section>
+  <div class="buttons"><button class="plain" id="loader-back">Назад</button></div>
 </main>
 
 <main id="install" hidden>
@@ -151,6 +176,12 @@
       <input id="ssh-email" type="email" autocomplete="off" required>
       <small>Её требует Let's Encrypt, который выдаёт сертификат.</small>
     </label>
+    <label class="check">
+      <input type="checkbox" id="ssh-loader">
+      <span>Качать торренты через этот сервер
+        <small>Он будет скачивать раздачи для вас и друзей, которым вы разрешите. Адрес сервера увидят другие участники раздачи, поэтому за пиратские файлы хостеру могут пожаловаться.</small>
+      </span>
+    </label>
     <p class="error" id="install-error" role="alert"></p>
     <div class="buttons">
       <button type="button" class="plain" id="install-back">Назад</button>
@@ -161,7 +192,7 @@
     <p id="install-fingerprint-note">С этого компьютера на этот сервер ещё не заходили. Отпечаток его ключа:</p>
     <p class="code" id="install-fingerprint"></p>
     <p class="note">Если хостер показывает отпечаток в своей панели, сверьте их. Они должны совпасть.</p>
-    <p>Программа поставит Docker, если его нет, откроет порты 443 и 7842 и запустит один контейнер. Остальное на сервере не изменится.</p>
+    <p id="install-plan"></p>
     <div class="buttons">
       <button class="plain" id="install-cancel">Отмена</button>
       <button class="primary" id="install-go">Установить</button>
@@ -174,6 +205,7 @@
   <div id="install-done" hidden>
     <p><b id="install-host"></b> работает и проверен с этого компьютера.</p>
     <p>Новым друзьям доступ к серверу придёт вместе с приглашением. Тем, кого вы добавили раньше, отправьте код сервера: его вставляют через «Ввести код».</p>
+    <p id="install-access">Качать через сервер пока можете только вы. Дальше выберите, кому из друзей это разрешить.</p>
     <div class="buttons">
       <button class="secondary" id="install-copy">Скопировать код сервера</button>
       <button class="primary" id="install-finish">Готово</button>
@@ -183,7 +215,8 @@
 
 <dialog id="server">
   <h2 id="server-name"></h2>
-  <p>Код даёт доступ к серверу. Отправляйте его только друзьям.</p>
+  <p>Код даёт доступ к серверу. Отправляйте его только друзьям. Качать через сервер по нему нельзя, это право вы даёте отдельно.</p>
+  <button class="secondary" id="server-loader"></button>
   <p class="error" id="server-error" role="alert"></p>
   <div class="buttons">
     <button class="danger" id="server-remove">Удалить</button>
@@ -247,6 +280,18 @@
 </dialog>
 
 <div id="toast" role="status" aria-live="polite"></div>
+<template id="action-row">
+  <li class="line">
+    <span class="grow"><b></b><small></small></span>
+    <button class="secondary"></button>
+  </li>
+</template>
+<template id="person-row">
+  <li><label class="line">
+    <span class="grow"><b></b><small></small></span>
+    <input type="checkbox" class="toggle" role="switch">
+  </label></li>
+</template>
 <template id="row">
   <li><button class="line">
     <span class="dot"></span>

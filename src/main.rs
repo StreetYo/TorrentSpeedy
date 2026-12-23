@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand};
 
 use torrentspeedy::{
     client::{local_url, parse_hash},
-    engine::{Engine, data_dir},
+    engine::{Engine, LoaderSetup, data_dir},
     relay::{self, NetOptions, Relay},
     state::{ClientConfig, Store},
 };
@@ -60,6 +60,13 @@ enum Command {
         #[arg(long, hide = true, conflicts_with = "bind")]
         relay_only: bool,
     },
+    /// Качать раздачи на сервере. Команду запускает скрипт установки
+    #[command(hide = true)]
+    Serve {
+        /// Прочитать настройки из stdin, сохранить их и показать ключ
+        #[arg(long)]
+        init: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -112,10 +119,11 @@ enum ClientCommand {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let store = Store::open(match cli.data_dir {
+    let dir = match cli.data_dir {
         Some(d) => d,
         None => data_dir()?,
-    })?;
+    };
+    let store = Store::open(dir.clone())?;
     let opts = match &cli.command {
         Command::Run {
             bind, relay_only, ..
@@ -176,6 +184,15 @@ async fn main() -> Result<()> {
             println!("Удалён: {}", engine.remove_friend(&friend)?);
         }
         Command::Relay(cmd) => relay_command(&engine, cmd).await?,
+        Command::Serve { init: true } => {
+            let setup: LoaderSetup = serde_json::from_reader(std::io::stdin())?;
+            engine.init_loader(setup, dir.join("files"))?;
+            println!("{}", engine.id());
+        }
+        Command::Serve { init: false } => {
+            engine.start().await?;
+            std::future::pending::<()>().await;
+        }
         Command::Run { name, .. } => {
             if let Some(name) = name {
                 engine.set_name(&name)?;

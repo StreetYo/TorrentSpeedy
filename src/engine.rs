@@ -1,6 +1,7 @@
 //! Включение и выключение ускорения. Этим пользуются и окно, и консольная программа.
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -9,18 +10,26 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use iroh::{EndpointId, SecretKey};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::{
-    client::{NotRunning, Qbittorrent, TorrentClient, WrongPassword, save_password},
+    client::{LocalTorrent, NotRunning, Qbittorrent, TorrentClient, WrongPassword, save_password},
     deploy,
+    loader::{Ask, Report},
     net::{FriendStatus, Node, RelayState},
     relay::{self, NetOptions, Relay},
     say,
     setup::{QbHome, utorrent_dir},
-    state::{ClientConfig, DEFAULT_NAME, InviteCode, State, Store, clean_name, now},
+    state::{ClientConfig, DEFAULT_NAME, Friend, InviteCode, State, Store, clean_name, now},
 };
+
+/// Настройки загрузчика, которые программа владельца передаёт на сервер.
+#[derive(Serialize, Deserialize)]
+pub struct LoaderSetup {
+    pub owner: EndpointId,
+    pub relay: Relay,
+}
 
 /// Второй запуск, пока первый ещё стартует, только показал бы лишнее окно.
 const LAUNCH_PAUSE: Duration = Duration::from_secs(20);
@@ -53,6 +62,8 @@ pub struct View {
     /// Свои серверы, по имени.
     servers: Vec<String>,
     server_state: RelayState,
+    /// Серверы, через которые можно качать.
+    loaders: Vec<LoaderView>,
     notices: Vec<String>,
 }
 
@@ -71,6 +82,21 @@ struct FriendView {
     id: String,
     name: String,
     pending: bool,
+    #[serde(flatten)]
+    status: FriendStatus,
+}
+
+#[derive(Serialize)]
+struct LoaderView {
+    id: String,
+    host: String,
+    /// Кто открыл доступ. Пусто, если сервер наш.
+    from: Option<String>,
+    /// Кому из друзей можно качать через наш сервер.
+    allowed: BTreeSet<EndpointId>,
+    /// Сервер уже знает об этих правах.
+    applied: bool,
+    report: Option<Report>,
     #[serde(flatten)]
     status: FriendStatus,
 }
@@ -271,11 +297,19 @@ impl Engine {
         relay::check(&self.server(host)?).await
     }
 
-    /// Только забывает сервер, на самом сервере ничего не меняется.
+    /// Забывает сервер. Всё, что на нём установлено, остаётся, только доступ друзей закрывается.
     pub async fn remove_server(&self, host: &str) -> Result<()> {
         self.server(host)?;
+        let own = |f: &Friend| matches!(&f.loader, Some(l) if l.from.is_none() && l.host == host);
+        let loader = self.store.load()?.friends.into_iter().find(own);
+        if let (Some(node), Some(loader)) = (self.node(), loader)
+            && let Err(e) = node.tell_loader(loader.id, &Ask::Members(vec![])).await
+        {
+            say!("{host}: не закрыть доступ друзей к загрузке: {e:#}");
+        }
         self.store.update(|s| {
             s.relays.retain(|r| r.host() != host);
+            s.friends.retain(|f| !own(f));
             Ok(())
         })?;
         self.restart().await
@@ -288,12 +322,19 @@ impl Engine {
         fingerprint: &str,
         host: &str,
         email: &str,
+        loader: bool,
         progress: impl Fn(&str),
     ) -> Result<String> {
         let _busy = self.installing_server.lock().await;
         let known = self.server(&host.trim().to_ascii_lowercase()).ok();
-        let relay =
-            deploy::install(server, fingerprint, host, email.trim(), known, &progress).await?;
+        let owner = loader.then(|| self.id());
+        let job = deploy::Install {
+            host,
+            email: email.trim(),
+            known,
+            owner,
+        };
+        let (relay, loader) = deploy::install(server, fingerprint, job, &progress).await?;
         progress("Проверяю связь с этого компьютера...");
         relay::check(&relay).await.context(
             "сервер установлен, но отсюда недоступен. Проверьте, что в панели хостера \
@@ -301,8 +342,65 @@ impl Engine {
         )?;
         let host = relay.host();
         say!("{host}: сервер установлен.");
+        if let Some(id) = loader {
+            self.store.update(|s| s.add_own_loader(id, &host))?;
+        }
         self.save_server(relay).await?;
         Ok(host)
+    }
+
+    // ---- загрузка через сервер ----
+
+    /// Готовит папку данных на самом сервере. Скачанное и ключ при повторной установке остаются.
+    pub fn init_loader(&self, setup: LoaderSetup, dir: PathBuf) -> Result<()> {
+        self.store.update(|s| {
+            s.name = clean_name(&setup.relay.host());
+            s.client = Some(ClientConfig::Loader { dir });
+            s.relays = vec![setup.relay];
+            if s.owner.replace(setup.owner) != Some(setup.owner) {
+                // Сервером управляет другой человек, прежние права больше не действуют.
+                s.friends.clear();
+            }
+            s.add_friend(setup.owner, "Владелец", None)
+        })
+    }
+
+    fn working_node(&self) -> Result<Arc<Node>> {
+        self.node().context("сначала включите программу")
+    }
+
+    /// Незаконченные раздачи из торрент-клиента, которые можно отдать серверу.
+    pub async fn unfinished(&self) -> Result<Vec<LocalTorrent>> {
+        self.working_node()?.unfinished().await
+    }
+
+    pub async fn load_through(&self, loader: &str, hash: &str) -> Result<()> {
+        self.working_node()?
+            .load_through(parse_id(loader)?, hash)
+            .await
+    }
+
+    pub async fn unload(&self, loader: &str, hash: &str) -> Result<()> {
+        let ask = Ask::Remove { hash: hash.into() };
+        self.working_node()?
+            .tell_loader(parse_id(loader)?, &ask)
+            .await
+    }
+
+    /// Разрешает другу качать через наш сервер или запрещает.
+    /// Если сервер сейчас не в сети, он узнает об этом при подключении.
+    pub async fn set_access(&self, loader: &str, friend: &str, on: bool) -> Result<()> {
+        let (loader, friend) = (parse_id(loader)?, parse_id(friend)?);
+        let wanted = self.store.update(|s| {
+            s.set_access(loader, friend, on)?;
+            Ok(s.wanted_members(loader))
+        })?;
+        if let (Some(node), Some(wanted)) = (self.node(), wanted)
+            && node.friend_status(loader).online
+        {
+            node.tell_loader(loader, &Ask::Members(wanted)).await?;
+        }
+        Ok(())
     }
 
     pub fn remove_friend(&self, who: &str) -> Result<String> {
@@ -311,7 +409,7 @@ impl Engine {
     }
 
     pub fn rename_friend(&self, id: &str, name: &str) -> Result<()> {
-        let id = id.parse().ok().context("неверный ключ друга")?;
+        let id = parse_id(id)?;
         self.store.update(|s| {
             s.rename_friend(id, name);
             Ok(())
@@ -446,6 +544,32 @@ impl Engine {
             ..
         } = self.store.load()?;
         let node = self.node();
+        let friend_status = |id| {
+            node.as_ref()
+                .map(|n| n.friend_status(id))
+                .unwrap_or_default()
+        };
+        let (loaders, friends): (Vec<_>, Vec<_>) =
+            friends.into_iter().partition(|f| f.loader.is_some());
+        let friend_name = |id| friends.iter().find(|f| f.id == id).map(|f| f.name.clone());
+        let loaders = loaders
+            .into_iter()
+            .filter_map(|f| {
+                let status = friend_status(f.id);
+                let access = f.loader?;
+                let report = node.as_ref().and_then(|n| n.loader_report(f.id));
+                let members = report.as_ref().and_then(|r| r.members.as_ref());
+                Some(LoaderView {
+                    id: f.id.to_string(),
+                    host: access.host,
+                    from: access.from.map(|id| friend_name(id).unwrap_or_default()),
+                    applied: status.online && members == Some(&access.allowed),
+                    allowed: access.allowed,
+                    report: report.filter(|_| status.online),
+                    status,
+                })
+            })
+            .collect();
         let status = node.as_ref().map(|n| n.client_status());
         Ok(View {
             name,
@@ -456,6 +580,7 @@ impl Engine {
                     ClientConfig::Qbittorrent { .. } => ("qbittorrent", 0, vec![]),
                     ClientConfig::Utorrent { .. } => ("utorrent", 0, vec![]),
                     ClientConfig::Manual { port, hashes } => ("manual", port, hashes),
+                    ClientConfig::Loader { .. } => ("loader", 0, vec![]),
                 };
                 ClientView {
                     kind,
@@ -471,17 +596,19 @@ impl Engine {
                     id: f.id.to_string(),
                     name: f.name,
                     pending: f.pending.is_some(),
-                    status: node
-                        .as_ref()
-                        .map(|n| n.friend_status(f.id))
-                        .unwrap_or_default(),
+                    status: friend_status(f.id),
                 })
                 .collect(),
             servers: relays.iter().map(Relay::host).collect(),
+            loaders,
             server_state: node.as_ref().map(|n| n.relay_state()).unwrap_or_default(),
             notices: node.map(|n| n.take_notices()).unwrap_or_default(),
         })
     }
+}
+
+fn parse_id(id: &str) -> Result<EndpointId> {
+    id.parse().ok().context("неверный ключ")
 }
 
 /// Папка данных: `%APPDATA%\TorrentSpeedy`, для проверок её можно сменить.

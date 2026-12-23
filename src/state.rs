@@ -1,6 +1,7 @@
 //! Ключ устройства, друзья и приглашения. Всё лежит в одной папке данных.
 
 use std::{
+    collections::BTreeSet,
     fs::{self, File, OpenOptions},
     io::Write,
     path::PathBuf,
@@ -12,7 +13,7 @@ use data_encoding::BASE32_NOPAD;
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::relay::Relay;
+use crate::{loader::Member, relay::Relay};
 
 pub const INVITE_SECRET_LEN: usize = 16;
 pub type InviteSecret = [u8; INVITE_SECRET_LEN];
@@ -21,6 +22,8 @@ const INVITE_PREFIX: &str = "TS2-";
 const INVITE_HEAD: usize = 32 + INVITE_SECRET_LEN + 8;
 const MAX_INVITE_RELAYS: usize = 4;
 const MAX_NAME_CHARS: usize = 32;
+/// Сколько серверов может открыть нам один друг.
+const MAX_OFFERS: usize = 4;
 pub const DEFAULT_NAME: &str = "Друг";
 
 /// Код для пересылки: приставка, base32 и контрольная сумма.
@@ -64,6 +67,8 @@ pub enum ClientConfig {
     Utorrent { dir: PathBuf },
     /// Клиент без API: известны только порт раздачи и список info_hash.
     Manual { port: u16, hashes: Vec<String> },
+    /// Программа работает на сервере и качает сама, в эту папку.
+    Loader { dir: PathBuf },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +80,26 @@ pub struct Friend {
     /// Секрет чужого приглашения, пока оно не подтверждено.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<InviteSecret>,
+    /// Это не человек, а сервер, который качает раздачи.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loader: Option<LoaderAccess>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoaderAccess {
+    pub host: String,
+    /// Друг, который открыл нам доступ. У своего сервера пусто.
+    pub from: Option<EndpointId>,
+    /// Кому из друзей разрешено качать через свой сервер.
+    #[serde(default)]
+    pub allowed: BTreeSet<EndpointId>,
+}
+
+/// Сервер, который владелец открывает другу.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Offer {
+    pub id: EndpointId,
+    pub host: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +126,9 @@ pub struct State {
     /// Не ставить новые версии без спроса.
     #[serde(default)]
     pub manual_update: bool,
+    /// Только на сервере: кто управляет доступом к нему.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<EndpointId>,
 }
 
 impl State {
@@ -119,17 +147,142 @@ impl State {
             f.pending = pending;
             return Ok(());
         }
+        self.push_friend(id, &name, pending, None)
+    }
+
+    fn push_friend(
+        &mut self,
+        id: EndpointId,
+        name: &str,
+        pending: Option<InviteSecret>,
+        loader: Option<LoaderAccess>,
+    ) -> Result<()> {
         let slot = (2..=254)
             .find(|s| self.friends.iter().all(|f| f.slot != *s))
             .context("слишком много друзей")?;
-        let name = self.unique_name(id, &name);
+        let name = self.unique_name(id, name);
         self.friends.push(Friend {
             id,
             name,
             slot,
             pending,
+            loader,
         });
         Ok(())
+    }
+
+    // ---- серверы, которые качают раздачи ----
+
+    /// Запоминает свой сервер. Права, выданные раньше, сохраняются.
+    pub fn add_own_loader(&mut self, id: EndpointId, host: &str) -> Result<()> {
+        // Сервер с тем же именем переустановили с нуля: ключ у него новый, а люди те же.
+        let old = self
+            .friends
+            .iter()
+            .position(|f| matches!(&f.loader, Some(l) if l.from.is_none() && l.host == host));
+        let allowed = old.and_then(|i| self.friends.remove(i).loader);
+        self.friends.retain(|f| f.id != id);
+        let access = LoaderAccess {
+            host: host.into(),
+            from: None,
+            allowed: allowed.map(|l| l.allowed).unwrap_or_default(),
+        };
+        self.push_friend(id, &clean_name(host), None, Some(access))
+    }
+
+    /// Свой сервер по ключу.
+    fn own_loader(&mut self, id: EndpointId) -> Option<&mut LoaderAccess> {
+        let f = self.friends.iter_mut().find(|f| f.id == id)?;
+        f.loader.as_mut().filter(|l| l.from.is_none())
+    }
+
+    pub fn set_access(&mut self, loader: EndpointId, friend: EndpointId, on: bool) -> Result<()> {
+        let person = self.friend(friend).is_some_and(|f| f.loader.is_none());
+        ensure!(person, "такого друга нет");
+        let own = self.own_loader(loader).context("это не ваш сервер")?;
+        if on {
+            own.allowed.insert(friend);
+        } else {
+            own.allowed.remove(&friend);
+        }
+        Ok(())
+    }
+
+    /// Кого свой сервер должен пускать. `None`: этим сервером управляет кто-то другой.
+    pub fn wanted_members(&self, loader: EndpointId) -> Option<Vec<Member>> {
+        let access = self.friend(loader)?.loader.as_ref()?;
+        let people = self
+            .friends
+            .iter()
+            .filter(|f| access.allowed.contains(&f.id));
+        access.from.is_none().then(|| {
+            people
+                .map(|f| Member {
+                    id: f.id,
+                    name: f.name.clone(),
+                })
+                .collect()
+        })
+    }
+
+    /// Что ответить другу на вопрос, через какие наши серверы ему можно качать.
+    pub fn offers_for(&self, friend: EndpointId) -> Vec<Offer> {
+        self.friends
+            .iter()
+            .filter_map(|f| Some((f.id, f.loader.as_ref()?)))
+            .filter(|(_, l)| l.from.is_none() && l.allowed.contains(&friend))
+            .map(|(id, l)| Offer {
+                id,
+                host: l.host.clone(),
+            })
+            .collect()
+    }
+
+    /// Приводит серверы, открытые этим другом, к его последнему ответу.
+    /// Возвращает имена появившихся и пропавших.
+    pub fn take_offers(
+        &mut self,
+        from: EndpointId,
+        me: EndpointId,
+        offers: &[Offer],
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let (mut added, mut removed) = (vec![], vec![]);
+        self.friends.retain(|f| {
+            let keep = !matches!(&f.loader, Some(l) if l.from == Some(from))
+                || offers.iter().any(|o| o.id == f.id);
+            if !keep {
+                removed.push(f.name.clone());
+            }
+            keep
+        });
+        for o in offers.iter().take(MAX_OFFERS) {
+            // Чужой ответ не должен подменять людей и серверы, которые уже есть в списке.
+            if o.id == me || self.friend(o.id).is_some() {
+                continue;
+            }
+            let host = clean_name(&o.host);
+            let access = LoaderAccess {
+                host: host.clone(),
+                from: Some(from),
+                allowed: BTreeSet::new(),
+            };
+            self.push_friend(o.id, &host, None, Some(access))?;
+            added.push(host);
+        }
+        Ok((added, removed))
+    }
+
+    /// На сервере: оставляет в списке только владельца и этих людей. Возвращает тех, кого убрал.
+    pub fn set_members(&mut self, members: &[Member]) -> Result<BTreeSet<EndpointId>> {
+        let owner = self.owner;
+        let stays = |id| owner == Some(id) || members.iter().any(|m| m.id == id);
+        let gone = self.friends.iter().map(|f| f.id).filter(|id| !stays(*id));
+        let gone: BTreeSet<_> = gone.collect();
+        self.friends.retain(|f| stays(f.id));
+        for m in members {
+            self.add_friend(m.id, &m.name, None)?;
+        }
+        Ok(gone)
     }
 
     fn unique_name(&self, id: EndpointId, name: &str) -> String {
@@ -178,7 +331,14 @@ impl State {
             .friends
             .iter()
             .position(|f| f.name == who || f.id.to_string() == who)?;
-        Some(self.friends.remove(i))
+        let gone = self.friends.remove(i);
+        // Вместе с другом уходят его права на наши серверы и его серверы у нас.
+        self.friends
+            .retain(|f| !matches!(&f.loader, Some(l) if l.from == Some(gone.id)));
+        for own in self.friends.iter_mut().filter_map(|f| f.loader.as_mut()) {
+            own.allowed.remove(&gone.id);
+        }
+        Some(gone)
     }
 
     pub fn create_invite(&mut self, me: EndpointId, ttl_secs: u64, now: u64) -> Result<String> {
@@ -449,6 +609,71 @@ mod tests {
                 .join(InviteCode::decode(&text).unwrap(), friend, "x", 1001)
                 .is_err()
         );
+    }
+
+    fn people<const N: usize>() -> [EndpointId; N] {
+        std::array::from_fn(|_| SecretKey::generate().public())
+    }
+
+    #[test]
+    fn owner_decides_who_uses_the_loader() {
+        let [server, alex, kate, stranger] = people();
+        let mut s = State::default();
+        s.add_friend(alex, "Alex", None).unwrap();
+        s.add_friend(kate, "Kate", None).unwrap();
+        s.add_own_loader(server, "my.example.org").unwrap();
+        // Пока владелец не разрешил, качать не может никто.
+        assert!(s.wanted_members(server).unwrap().is_empty());
+        assert!(s.offers_for(alex).is_empty());
+
+        s.set_access(server, alex, true).unwrap();
+        assert!(s.set_access(server, stranger, true).is_err());
+        assert!(s.set_access(server, server, true).is_err());
+        assert!(s.set_access(kate, alex, true).is_err());
+        assert_eq!(s.offers_for(alex)[0].id, server);
+        assert!(s.offers_for(kate).is_empty());
+
+        // Переустановка меняет ключ сервера, но не права.
+        let [again] = people();
+        s.add_own_loader(again, "my.example.org").unwrap();
+        assert!(s.friend(server).is_none());
+        assert_eq!(s.wanted_members(again).unwrap()[0].id, alex);
+
+        // Удалённый друг теряет и право качать.
+        s.remove_friend("Alex");
+        assert!(s.wanted_members(again).unwrap().is_empty());
+    }
+
+    #[test]
+    fn friend_gets_and_loses_servers() {
+        let [me, alex, kate, server] = people();
+        let mut s = State::default();
+        s.add_friend(alex, "Alex", None).unwrap();
+        s.add_friend(kate, "Kate", None).unwrap();
+        let offer = |id| Offer {
+            id,
+            host: "a.org".into(),
+        };
+        // Нельзя подменить людей из списка и нас самих.
+        let news = s.take_offers(alex, me, &[offer(server), offer(kate), offer(me)]);
+        assert_eq!(news.unwrap(), (vec!["a.org".to_string()], vec![]));
+        assert!(s.friend(kate).unwrap().loader.is_none());
+        // Сервер друга не наш: права на нём мы не раздаём и дальше его не предлагаем.
+        assert!(s.wanted_members(server).is_none());
+        assert!(s.set_access(server, kate, true).is_err());
+        assert!(s.offers_for(kate).is_empty());
+
+        assert_eq!(s.take_offers(kate, me, &[]).unwrap(), (vec![], vec![]));
+        assert!(
+            s.friend(server).is_some(),
+            "закрыть доступ может только тот, кто открыл"
+        );
+        s.take_offers(alex, me, &[]).unwrap();
+        assert!(s.friend(server).is_none());
+
+        s.take_offers(alex, me, &[offer(server)]).unwrap();
+        s.remove_friend("Alex");
+        assert!(s.friend(server).is_none());
     }
 
     #[test]

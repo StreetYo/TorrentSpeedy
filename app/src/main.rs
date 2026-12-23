@@ -14,7 +14,7 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 use torrentspeedy::{
-    client::parse_hash,
+    client::{LocalTorrent, parse_hash},
     deploy::{self, HostKey, Server},
     engine::{Engine, Found, QbStep, View, data_dir},
     log,
@@ -137,14 +137,35 @@ async fn install_server(
     fingerprint: String,
     host: String,
     email: String,
+    loader: bool,
     progress: Channel<String>,
 ) -> Answer<String> {
     let progress = |line: &str| {
         let _ = progress.send(line.into());
     };
-    app.install_server(&server, &fingerprint, &host, &email, progress)
+    app.install_server(&server, &fingerprint, &host, &email, loader, progress)
         .await
         .map_err(text)
+}
+
+#[tauri::command]
+async fn unfinished(app: App<'_>) -> Answer<Vec<LocalTorrent>> {
+    app.unfinished().await.map_err(text)
+}
+
+#[tauri::command]
+async fn load_through(app: App<'_>, loader: String, hash: String) -> Answer<()> {
+    app.load_through(&loader, &hash).await.map_err(text)
+}
+
+#[tauri::command]
+async fn unload(app: App<'_>, loader: String, hash: String) -> Answer<()> {
+    app.unload(&loader, &hash).await.map_err(text)
+}
+
+#[tauri::command]
+async fn set_access(app: App<'_>, loader: String, friend: String, on: bool) -> Answer<()> {
+    app.set_access(&loader, &friend, on).await.map_err(text)
 }
 
 #[tauri::command(async)]
@@ -310,6 +331,10 @@ fn main() {
             ssh_keys,
             server_key,
             install_server,
+            unfinished,
+            load_through,
+            unload,
+            set_access,
             rename_friend,
             remove_friend,
             find_clients,

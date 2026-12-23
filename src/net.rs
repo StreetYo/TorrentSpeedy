@@ -25,10 +25,11 @@ use tokio::{
 use serde::Serialize;
 
 use crate::{
-    client::{Snapshot, TorrentClient},
+    client::{LocalTorrent, Snapshot, TorrentClient},
+    loader::{Ask, Loader, MAX_ANSWER, MAX_ASK, Report},
     relay::Relay,
     say,
-    state::{DEFAULT_NAME, Friend, INVITE_SECRET_LEN, Store, clean_name, now},
+    state::{DEFAULT_NAME, Friend, INVITE_SECRET_LEN, Offer, State, Store, clean_name, now},
 };
 
 pub const PEER_ALPN: &[u8] = b"torrentspeedy/peer/1";
@@ -36,6 +37,10 @@ pub const INVITE_ALPN: &[u8] = b"torrentspeedy/invite/1";
 
 const STREAM_TUNNEL: u8 = 0;
 const STREAM_SYNC: u8 = 1;
+/// Просьба к серверу, который качает раздачи.
+const STREAM_LOADER: u8 = 2;
+/// Вопрос другу: через какие твои серверы мне можно качать.
+const STREAM_OFFERS: u8 = 3;
 
 const TAG_LEN: usize = 16;
 type Tag = [u8; TAG_LEN];
@@ -50,6 +55,10 @@ const REDIAL_DELAY: Duration = Duration::from_secs(3);
 const DENIED_DELAY: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
 const SYNC_EVERY: Duration = Duration::from_secs(10);
+/// Как часто спрашивать у сервера, что он скачал.
+const REPORT_EVERY: Duration = Duration::from_secs(3);
+/// Сервер отвечает после того, как освободит место и примет раздачу.
+const LOADER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Сколько ждать прямого пути, прежде чем пустить торрент через relay.
 const SETTLE: Duration = Duration::from_secs(10);
 const FIRST_PORT: u16 = 50001;
@@ -115,6 +124,8 @@ pub struct Node {
     snapshot: watch::Sender<Snapshot>,
     sessions: Mutex<HashMap<EndpointId, Session>>,
     dialing: Mutex<HashSet<EndpointId>>,
+    /// Последний ответ каждого сервера, который качает раздачи.
+    reports: Mutex<HashMap<EndpointId, Report>>,
 }
 
 impl Node {
@@ -130,6 +141,7 @@ impl Node {
             snapshot: watch::Sender::new(Snapshot::default()),
             sessions: Mutex::default(),
             dialing: Mutex::default(),
+            reports: Mutex::default(),
         })
     }
 
@@ -465,11 +477,12 @@ impl Node {
         let local = listener.local_addr()?;
         let traffic = self.traffic(friend.id);
         tokio::select! {
-            r = self.accept_streams(conn, ip, &traffic) => r,
+            r = self.accept_streams(conn, friend.id, ip, &traffic) => r,
             r = accept_local(conn, listener, &traffic) => r,
             r = self.watch_friend(friend) => r,
             r = client_moved => r,
             r = self.sync_loop(conn, friend, local, &traffic) => r,
+            r = self.loader_loop(conn, friend) => r,
         }
     }
 
@@ -486,6 +499,7 @@ impl Node {
     async fn accept_streams(
         self: &Arc<Self>,
         conn: &Connection,
+        id: EndpointId,
         ip: Ipv4Addr,
         traffic: &Arc<Traffic>,
     ) -> Result<()> {
@@ -503,6 +517,8 @@ impl Node {
                 let _ = match kind[0] {
                     STREAM_TUNNEL => node.tunnel_to_client(send, recv, ip, traffic).await,
                     STREAM_SYNC => node.answer_sync(send, recv).await,
+                    STREAM_LOADER => node.answer_loader(id, send, recv).await,
+                    STREAM_OFFERS => node.answer_offers(id, send).await,
                     _ => Ok(()),
                 };
             });
@@ -630,6 +646,183 @@ impl Node {
         send.finish()?;
         Ok(())
     }
+
+    // ---- загрузка через сервер ----
+
+    /// У сервера спрашивает, что он качает, а у человека, какие серверы он нам открыл.
+    async fn loader_loop(&self, conn: &Connection, friend: &Friend) -> Result<()> {
+        if self.loader().is_some() {
+            return std::future::pending().await;
+        }
+        loop {
+            if friend.loader.is_some() {
+                self.watch_loader(conn, friend.id).await;
+                sleep(REPORT_EVERY).await;
+            } else {
+                // У старых версий программы этого вопроса нет, они молчат.
+                if let Ok(offers) = self.ask_offers(conn).await {
+                    self.take_offers(friend, offers)?;
+                }
+                sleep(SYNC_EVERY).await;
+            }
+        }
+    }
+
+    async fn watch_loader(&self, conn: &Connection, id: EndpointId) {
+        let mut report = self.ask_loader(conn, &Ask::List).await;
+        // Права меняют и без связи с сервером, поэтому сверяем их при каждом ответе.
+        let wanted = self.store.load().ok().and_then(|s| s.wanted_members(id));
+        if let (Ok(r), Some(wanted)) = (&report, wanted)
+            && r.members != Some(wanted.iter().map(|m| m.id).collect())
+        {
+            report = self.ask_loader(conn, &Ask::Members(wanted)).await;
+        }
+        match report {
+            Ok(report) => drop(self.reports.lock().unwrap().insert(id, report)),
+            Err(e) => say!("Сервер не ответил: {e:#}"),
+        }
+    }
+
+    pub fn loader_report(&self, id: EndpointId) -> Option<Report> {
+        self.reports.lock().unwrap().get(&id).cloned()
+    }
+
+    fn connection(&self, id: EndpointId) -> Option<Connection> {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.get(&id).map(|s| s.conn.clone())
+    }
+
+    /// Передаёт просьбу серверу, если он на связи.
+    pub async fn tell_loader(&self, id: EndpointId, ask: &Ask) -> Result<()> {
+        let conn = self.connection(id).context("сервер не в сети")?;
+        let report = self.ask_loader(&conn, ask).await?;
+        self.reports.lock().unwrap().insert(id, report);
+        Ok(())
+    }
+
+    async fn ask_loader(&self, conn: &Connection, ask: &Ask) -> Result<Report> {
+        let reply = timeout(LOADER_TIMEOUT, async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(&[STREAM_LOADER]).await?;
+            send.write_all(&serde_json::to_vec(ask)?).await?;
+            send.finish()?;
+            anyhow::Ok(recv.read_to_end(MAX_ANSWER).await?)
+        });
+        let reply = reply.await.context("сервер не отвечает")??;
+        let answer: std::result::Result<Report, String> = serde_json::from_slice(&reply)?;
+        answer.map_err(anyhow::Error::msg)
+    }
+
+    fn loader(&self) -> Option<&Loader> {
+        match &self.client {
+            TorrentClient::Loader(l) => Some(l),
+            _ => None,
+        }
+    }
+
+    async fn answer_loader(
+        &self,
+        id: EndpointId,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        let ask = timeout(LOADER_TIMEOUT, recv.read_to_end(MAX_ASK)).await??;
+        let answer = match serde_json::from_slice(&ask) {
+            Ok(ask) => self.obey(id, ask).await.map_err(|e| format!("{e:#}")),
+            Err(_) => Err("сервер не понял просьбу, обновите его".into()),
+        };
+        send.write_all(&serde_json::to_vec(&answer)?).await?;
+        send.finish()?;
+        Ok(())
+    }
+
+    /// Сюда попадают только те, кого владелец пустил: остальным соединение закрывается сразу.
+    async fn obey(&self, id: EndpointId, ask: Ask) -> Result<Report> {
+        let loader = self.loader().context("это не сервер")?;
+        // Право могли забрать уже после того, как соединение открылось.
+        let state = self.store.load()?;
+        ensure!(state.friend(id).is_some(), "доступ закрыт");
+        let owner = state.owner == Some(id);
+        match ask {
+            Ask::List => {}
+            Ask::Add { hash, source } => loader.add(id, &hash, source).await?,
+            Ask::Remove { hash } => loader.remove(id, owner, &hash).await?,
+            Ask::Members(members) => {
+                ensure!(owner, "права меняет только владелец сервера");
+                let gone = self.store.update(|s| s.set_members(&members))?;
+                self.cut_off(&gone);
+                loader.forget(&gone).await?;
+            }
+        }
+        let mut report = loader.report(id, owner).await;
+        if owner {
+            let friends = self.store.load()?.friends.into_iter().map(|f| f.id);
+            report.members = Some(friends.filter(|f| *f != id).collect());
+        }
+        Ok(report)
+    }
+
+    fn cut_off(&self, people: &BTreeSet<EndpointId>) {
+        let sessions = self.sessions.lock().unwrap();
+        for s in people.iter().filter_map(|id| sessions.get(id)) {
+            s.conn.close(CODE_DENIED.into(), b"denied");
+        }
+    }
+
+    async fn ask_offers(&self, conn: &Connection) -> Result<Vec<Offer>> {
+        let reply = timeout(STEP_TIMEOUT, async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(&[STREAM_OFFERS]).await?;
+            send.finish()?;
+            anyhow::Ok(recv.read_to_end(MAX_ANSWER).await?)
+        });
+        Ok(serde_json::from_slice(&reply.await??)?)
+    }
+
+    async fn answer_offers(&self, id: EndpointId, mut send: SendStream) -> Result<()> {
+        let offers = self.store.load()?.offers_for(id);
+        send.write_all(&serde_json::to_vec(&offers)?).await?;
+        send.finish()?;
+        Ok(())
+    }
+
+    fn take_offers(&self, friend: &Friend, offers: Vec<Offer>) -> Result<()> {
+        let me = self.endpoint.id();
+        let news = |s: &mut State| s.take_offers(friend.id, me, &offers);
+        // Обычно ничего не меняется, тогда и файл не переписываем.
+        let (added, removed) = news(&mut self.store.load()?)?;
+        if added.is_empty() && removed.is_empty() {
+            return Ok(());
+        }
+        self.store.update(news)?;
+        for host in added {
+            self.notice(format!(
+                "{}: теперь можно качать через сервер {host}",
+                friend.name
+            ));
+        }
+        for host in removed {
+            self.notice(format!("{}: доступ к серверу {host} закрыт", friend.name));
+        }
+        Ok(())
+    }
+
+    pub async fn unfinished(&self) -> Result<Vec<LocalTorrent>> {
+        let snapshot = self.snapshot.borrow().clone();
+        self.client.unfinished(&snapshot).await
+    }
+
+    /// Просит сервер скачать раздачу из нашего клиента.
+    pub async fn load_through(&self, id: EndpointId, hash: &str) -> Result<()> {
+        // В снимке нет приватных раздач, поэтому на сервер они не попадут.
+        let known = self.snapshot.borrow().hashes.contains(hash);
+        ensure!(known, "эту раздачу нельзя качать через сервер");
+        let ask = Ask::Add {
+            hash: hash.into(),
+            source: self.client.source(hash).await?,
+        };
+        self.tell_loader(id, &ask).await
+    }
 }
 
 fn tag_all(nonce: &[u8; 32], hashes: &BTreeSet<String>) -> HashMap<Tag, String> {
@@ -734,7 +927,10 @@ fn friend_addr(snapshot: &Snapshot, slot: u8) -> SocketAddrV4 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{ClientConfig, InviteCode, State};
+    use crate::{
+        loader::Member,
+        state::{ClientConfig, InviteCode, State},
+    };
     use iroh::{
         EndpointAddr, RelayMode, SecretKey, address_lookup::memory::MemoryLookup, endpoint::presets,
     };
@@ -849,6 +1045,65 @@ mod tests {
         timeout(POLL * 3, conn.closed())
             .await
             .expect("удалённый друг остался на связи");
+    }
+
+    #[tokio::test]
+    async fn only_owner_changes_access_to_loader() {
+        let lookup = MemoryLookup::new();
+        let (server, owner) = (endpoint(&lookup).await, endpoint(&lookup).await);
+        let (friend, stranger) = (endpoint(&lookup).await, endpoint(&lookup).await);
+        let (id, st) = (server.id(), store(&server));
+        st.update(|s| {
+            s.owner = Some(owner.id());
+            s.add_friend(owner.id(), "owner", None)
+        })
+        .unwrap();
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-data/loader");
+        let config = ClientConfig::Loader { dir: dir.into() };
+        let client = TorrentClient::new(&config).unwrap();
+        let node = Node::new(server, st.clone(), client);
+        tokio::spawn(node.clone().run());
+
+        let member = |ep: &Endpoint| Member {
+            id: ep.id(),
+            name: "x".into(),
+        };
+        let dial = |ep: &Endpoint| {
+            let ep = ep.clone();
+            async move { ep.connect(id, PEER_ALPN).await.unwrap() }
+        };
+        // Просьбы отправляет любой узел, здесь важен только ключ соединения.
+        let ask = |conn, ask| {
+            let node = node.clone();
+            async move { node.ask_loader(&conn, &ask).await }
+        };
+
+        // Чужому и другу без разрешения не отвечаем вообще.
+        for ep in [&stranger, &friend] {
+            assert!(ask(dial(ep).await, Ask::List).await.is_err());
+        }
+
+        let by_owner = dial(&owner).await;
+        let report = ask(by_owner.clone(), Ask::Members(vec![member(&friend)])).await;
+        assert_eq!(report.unwrap().members, Some(BTreeSet::from([friend.id()])));
+
+        // Друг видит только своё, списка людей не получает и права не меняет.
+        let by_friend = dial(&friend).await;
+        let report = ask(by_friend.clone(), Ask::List).await.unwrap();
+        assert!(report.members.is_none() && report.jobs.is_empty());
+        let grab = Ask::Members(vec![member(&friend), member(&stranger)]);
+        let e = ask(by_friend.clone(), grab).await.unwrap_err();
+        assert!(e.to_string().contains("только владелец"), "{e}");
+        assert!(st.load().unwrap().friend(stranger.id()).is_none());
+        assert!(ask(dial(&stranger).await, Ask::List).await.is_err());
+
+        // Право забрали: соединение рвётся сразу, новое не открыть.
+        ask(by_owner, Ask::Members(vec![])).await.unwrap();
+        timeout(POLL, by_friend.closed())
+            .await
+            .expect("друг без права остался на связи");
+        assert!(ask(dial(&friend).await, Ask::List).await.is_err());
+        assert!(st.load().unwrap().friend(owner.id()).is_some());
     }
 
     #[tokio::test]

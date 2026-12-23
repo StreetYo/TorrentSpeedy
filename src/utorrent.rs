@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::HEXLOWER;
 
-use crate::client::Snapshot;
+use crate::client::{LocalTorrent, Snapshot};
 
 pub struct Utorrent {
     dir: PathBuf,
@@ -26,6 +26,8 @@ struct Cache {
     snapshot: Snapshot,
     /// Приватность раздачи не меняется, torrent-файл читаем один раз.
     public: HashMap<String, bool>,
+    /// Раздачи из снимка и их torrent-файлы.
+    torrents: Vec<(LocalTorrent, PathBuf)>,
 }
 
 impl Utorrent {
@@ -46,10 +48,21 @@ impl Utorrent {
         let stamp = (modified(&settings)?, modified(&resume)?);
         let mut cache = self.cache.lock().unwrap();
         if cache.stamp != Some(stamp) {
-            cache.snapshot = self.read(&settings, &resume, &mut cache.public)?;
+            (cache.snapshot, cache.torrents) = self.read(&settings, &resume, &mut cache.public)?;
             cache.stamp = Some(stamp);
         }
         Ok(cache.snapshot.clone())
+    }
+
+    pub fn torrents(&self) -> Vec<LocalTorrent> {
+        let cache = self.cache.lock().unwrap();
+        cache.torrents.iter().map(|(t, _)| t.clone()).collect()
+    }
+
+    pub fn export(&self, hash: &str) -> Option<Vec<u8>> {
+        let cache = self.cache.lock().unwrap();
+        let (_, file) = cache.torrents.iter().find(|(t, _)| t.hash == hash)?;
+        fs::read(file).ok()
     }
 
     fn read(
@@ -57,7 +70,7 @@ impl Utorrent {
         settings: &Path,
         resume: &Path,
         public: &mut HashMap<String, bool>,
-    ) -> Result<Snapshot> {
+    ) -> Result<(Snapshot, Vec<(LocalTorrent, PathBuf)>)> {
         let data = fs::read(settings)?;
         let settings = parse(&data).context("не прочитать settings.dat")?;
         let port = settings
@@ -82,6 +95,7 @@ impl Utorrent {
             listen: Some(SocketAddrV4::new(ip, port)),
             ..Default::default()
         };
+        let mut torrents = vec![];
         for (file, item) in items {
             let Some(Value::Bytes(hash)) = item.get("info") else {
                 continue;
@@ -91,8 +105,8 @@ impl Utorrent {
             }
             let hash = HEXLOWER.encode(hash);
             let known = public.get(&hash).copied();
+            let path = self.dir.join(String::from_utf8_lossy(file).as_ref());
             let is_public = known.unwrap_or_else(|| {
-                let path = self.dir.join(String::from_utf8_lossy(file).as_ref());
                 match is_public(&path) {
                     Ok(p) => *public.entry(hash.clone()).or_insert(p),
                     // Признак приватности неизвестен: не показываем и проверим в следующий раз.
@@ -100,10 +114,18 @@ impl Utorrent {
                 }
             });
             if is_public {
+                let caption = item.get("caption").and_then(Value::text);
+                let finished = item.get("completed_on").and_then(Value::int);
+                let torrent = LocalTorrent {
+                    hash: hash.clone(),
+                    name: caption.unwrap_or_default().into(),
+                    progress: finished.filter(|t| *t > 0).map(|_| 1.0),
+                };
+                torrents.push((torrent, path));
                 snapshot.hashes.insert(hash);
             }
         }
-        Ok(snapshot)
+        Ok((snapshot, torrents))
     }
 }
 
@@ -253,8 +275,18 @@ mod tests {
         for f in ["public.torrent", "stopped.torrent"] {
             fs::write(dir.join(f), "d4:infod4:name1:xee").unwrap();
         }
-        let s = Utorrent::new(dir).snapshot().unwrap();
+        let client = Utorrent::new(dir);
+        let s = client.snapshot().unwrap();
         assert_eq!(s.listen, Some("127.0.0.1:43060".parse().unwrap()));
         assert_eq!(s.hashes.into_iter().collect::<Vec<_>>(), ["61".repeat(20)]);
+        assert_eq!(client.torrents().len(), 1);
+        assert_eq!(
+            client.export(&"61".repeat(20)).unwrap(),
+            b"d4:infod4:name1:xee"
+        );
+        assert!(
+            client.export(&"70".repeat(20)).is_none(),
+            "приватная раздача"
+        );
     }
 }

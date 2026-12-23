@@ -5,6 +5,29 @@ $flags = '-C', 'target-feature=+crt-static',
     "--remap-path-prefix=$PSScriptRoot=."
 $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 
+# Загрузчик для сервера: та же программа под Linux, собранная через zig. Её кладёт внутрь build.rs.
+$linux = 'x86_64-unknown-linux-musl'
+$tools = "$PSScriptRoot/target/tools"
+$loader = "$PSScriptRoot/target/loader.gz"
+if (-not (Test-Path "$tools/Scripts/cargo-zigbuild.exe")) {
+    python -m venv $tools
+    if ($LASTEXITCODE) { throw 'нужен Python 3' }
+    & "$tools/Scripts/python" -m pip -q install 'ziglang==0.17.1' 'cargo-zigbuild==0.25.0'
+    if ($LASTEXITCODE) { throw 'не установить zig' }
+}
+rustup target add $linux
+if ($LASTEXITCODE) { throw "нет поддержки $linux" }
+$env:CARGO_ZIGBUILD_ZIG_PATH = "$tools/Lib/site-packages/ziglang/zig.exe"
+$env:TORRENTSPEEDY_LOADER = $null
+& "$tools/Scripts/cargo-zigbuild" zigbuild --manifest-path "$PSScriptRoot/Cargo.toml" --profile loader --target $linux --bin torrentspeedy-cli
+if ($LASTEXITCODE) { throw 'загрузчик для сервера не собрался' }
+$source = [IO.File]::OpenRead("$PSScriptRoot/target/$linux/loader/torrentspeedy-cli")
+$packed = [IO.Compression.GZipStream]::new([IO.File]::Create($loader), [IO.Compression.CompressionLevel]::SmallestSize)
+$source.CopyTo($packed)
+$packed.Dispose()
+$source.Dispose()
+$env:TORRENTSPEEDY_LOADER = $loader
+
 # Без ключа владельца установщик соберётся, но обновить им установленные программы нельзя.
 $key = "$env:USERPROFILE/.tauri/torrentspeedy-updater.key"
 $signed = Test-Path $key
@@ -23,7 +46,7 @@ try {
     if ($LASTEXITCODE) { throw 'сборка не удалась' }
 } finally {
     Pop-Location
-    $env:TAURI_SIGNING_PRIVATE_KEY = $null
+    $env:TAURI_SIGNING_PRIVATE_KEY = $env:TORRENTSPEEDY_LOADER = $null
 }
 
 $version = (Select-String "$PSScriptRoot/Cargo.toml" -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value

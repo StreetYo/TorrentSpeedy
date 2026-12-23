@@ -1,4 +1,4 @@
-//! Установка своего relay на сервер по SSH. Пароль и ключ живут в памяти, пока идёт установка.
+//! Установка своего relay и загрузчика на сервер по SSH. Пароль и ключ живут в памяти, пока идёт установка.
 
 use std::{
     net::Ipv4Addr,
@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use iroh::EndpointId;
 use russh::{
     ChannelMsg, Disconnect,
     client::{self, AuthResult, Handle},
@@ -19,11 +20,13 @@ use russh::{
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use crate::relay::Relay;
+use crate::{engine::LoaderSetup, relay::Relay};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// На слабом сервере установка Docker занимает несколько минут.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Программа для сервера, сжатая gzip. Пусто в сборке без неё, см. `build.rs`.
+const LOADER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/loader.gz"));
 const MAX_ERROR_OUTPUT: usize = 16 * 1024;
 
 #[derive(Deserialize)]
@@ -140,19 +143,31 @@ pub fn find_keys() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Ставит relay и возвращает его адрес с токеном.
-/// `known`: этот же relay из настроек, чтобы у друзей не перестали работать старые коды.
+/// Что поставить на сервер.
+pub struct Install<'a> {
+    pub host: &'a str,
+    pub email: &'a str,
+    /// Этот же relay из настроек, чтобы у друзей не перестали работать старые коды.
+    pub known: Option<Relay>,
+    /// Кто управляет загрузчиком. `None`: загрузчик не нужен.
+    pub owner: Option<EndpointId>,
+}
+
+/// Ставит relay и, если просили, загрузчик. Возвращает адрес relay с токеном и ключ загрузчика.
 pub async fn install(
     server: &Server,
     host_fingerprint: &str,
-    host: &str,
-    email: &str,
-    known: Option<Relay>,
+    job: Install<'_>,
     progress: impl Fn(&str),
-) -> Result<Relay> {
+) -> Result<(Relay, Option<EndpointId>)> {
+    let Install { host, email, .. } = job;
     let mut relay = Relay::create(host)?;
     // Проверяем почту до входа на сервер.
     relay.setup_script(email)?;
+    ensure!(
+        job.owner.is_none() || !LOADER.is_empty(),
+        "в этой сборке программы нет загрузчика для сервера, установите выпущенную версию"
+    );
     let host = relay.host();
 
     progress("Подключаюсь к серверу...");
@@ -165,7 +180,7 @@ pub async fn install(
     facts.check_domain(&host, server.address.trim())?;
     if let Some(old) = facts.token(&host) {
         relay.token = old;
-    } else if let Some(known) = known {
+    } else if let Some(known) = job.known {
         relay = known;
     }
 
@@ -174,8 +189,39 @@ pub async fn install(
     timeout(INSTALL_TIMEOUT, installing)
         .await
         .context("установка идёт слишком долго")??;
+
+    let mut loader = None;
+    if let Some(owner) = job.owner {
+        progress("Передаю загрузчик на сервер...");
+        let program = root.upload(LOADER).await?;
+        let setup = LoaderSetup {
+            owner,
+            relay: relay.clone(),
+        };
+        let script = loader_script(&program, &setup)?;
+        let installing = root.run(&script, |line| {
+            if !line.starts_with(LOADER_ID) {
+                progress(line);
+            }
+        });
+        let output = timeout(INSTALL_TIMEOUT, installing)
+            .await
+            .context("установка идёт слишком долго")??;
+        let id = output.lines().find_map(|l| l.strip_prefix(LOADER_ID));
+        let id = id.and_then(|id| id.trim().parse().ok());
+        loader = Some(id.context("сервер не сообщил ключ загрузчика")?);
+    }
     let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
-    Ok(relay)
+    Ok((relay, loader))
+}
+
+const LOADER_ID: &str = "loader=";
+
+fn loader_script(program: &str, setup: &LoaderSetup) -> Result<String> {
+    Ok(include_str!("loader-setup.sh")
+        .replace('\r', "")
+        .replace("{{PROGRAM}}", program)
+        .replace("{{SETUP}}", &serde_json::to_string(setup)?))
 }
 
 async fn login(server: &Server, host_fingerprint: &str) -> Result<Handle<Verify>> {
@@ -237,12 +283,10 @@ impl<'a> Root<'a> {
         })
     }
 
-    /// Скрипт с токеном лежит во временном файле, доступном только владельцу, и потом удаляется.
-    async fn run(&self, script: &str, on_line: impl Fn(&str)) -> Result<String> {
+    /// Кладёт данные во временный файл, доступный только владельцу, и возвращает его имя.
+    async fn upload(&self, data: &[u8]) -> Result<String> {
         let upload = "umask 077; f=$(mktemp) && cat > \"$f\" && echo \"$f\"";
-        let file = exec(self.session, upload, script.as_bytes(), |_| {})
-            .await?
-            .success()?;
+        let file = exec(self.session, upload, data, |_| {}).await?.success()?;
         let file = file.trim();
         ensure!(
             file.starts_with('/')
@@ -251,6 +295,12 @@ impl<'a> Root<'a> {
                     .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c)),
             "сервер вернул неверное имя файла"
         );
+        Ok(file.into())
+    }
+
+    /// Скрипт содержит токен, поэтому после запуска удаляется.
+    async fn run(&self, script: &str, on_line: impl Fn(&str)) -> Result<String> {
+        let file = self.upload(script.as_bytes()).await?;
         let command = format!("{} {file}; c=$?; rm -f {file}; exit $c", self.command);
         exec(self.session, &command, self.stdin.as_bytes(), on_line)
             .await?

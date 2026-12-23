@@ -12,10 +12,14 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{StatusCode, Url};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::{net::TcpStream, time::timeout};
 
-use crate::{state::ClientConfig, utorrent::Utorrent};
+use crate::{
+    loader::{Loader, Source},
+    state::ClientConfig,
+    utorrent::Utorrent,
+};
 
 pub const PASSWORD_ENV: &str = "TORRENTSPEEDY_QB_PASSWORD";
 
@@ -69,11 +73,22 @@ pub struct Snapshot {
     pub hashes: BTreeSet<String>,
 }
 
+/// Раздача в клиенте, которую можно попросить скачать на сервер.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LocalTorrent {
+    pub hash: String,
+    /// Пусто, если клиент не сообщает названий.
+    pub name: String,
+    /// От 0 до 1, если клиент это сообщает.
+    pub progress: Option<f64>,
+}
+
 #[derive(Clone)]
 pub enum TorrentClient {
     Qbittorrent(Arc<Qbittorrent>),
     Utorrent(Arc<Utorrent>),
     Manual { port: u16, hashes: BTreeSet<String> },
+    Loader(Arc<Loader>),
 }
 
 impl TorrentClient {
@@ -87,11 +102,12 @@ impl TorrentClient {
                 port: *port,
                 hashes: hashes.iter().cloned().collect(),
             },
+            ClientConfig::Loader { dir } => Self::Loader(Arc::new(Loader::open(dir)?)),
         })
     }
 
     pub fn can_add_peers(&self) -> bool {
-        matches!(self, Self::Qbittorrent(_))
+        matches!(self, Self::Qbittorrent(_) | Self::Loader(_))
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
@@ -108,6 +124,39 @@ impl TorrentClient {
                 })
                 .await
             }
+            Self::Loader(l) => l.snapshot().await,
+        }
+    }
+
+    /// Незаконченные раздачи из тех, что попали в снимок. Приватных среди них нет.
+    pub async fn unfinished(&self, snapshot: &Snapshot) -> Result<Vec<LocalTorrent>> {
+        let mut all = match self {
+            Self::Qbittorrent(q) => q.torrents().await?,
+            Self::Utorrent(u) => u.torrents(),
+            Self::Manual { hashes, .. } => hashes
+                .iter()
+                .map(|h| LocalTorrent {
+                    hash: h.clone(),
+                    name: String::new(),
+                    progress: None,
+                })
+                .collect(),
+            Self::Loader(_) => vec![],
+        };
+        all.retain(|t| snapshot.hashes.contains(&t.hash) && t.progress.is_none_or(|p| p < 1.0));
+        Ok(all)
+    }
+
+    /// Описание раздачи для сервера: torrent-файл, а если его нет, magnet-ссылка.
+    pub async fn source(&self, hash: &str) -> Result<Source> {
+        let file = match self {
+            Self::Qbittorrent(q) => q.export(hash).await,
+            Self::Utorrent(u) => u.export(hash),
+            _ => None,
+        };
+        match file {
+            Some(file) => Source::torrent(&file),
+            None => Ok(Source::Magnet(format!("magnet:?xt=urn:btih:{hash}"))),
         }
     }
 
@@ -115,6 +164,7 @@ impl TorrentClient {
     pub async fn ensure_peer(&self, hashes: &BTreeSet<String>, peer: SocketAddr) -> Result<()> {
         match self {
             Self::Qbittorrent(q) => q.ensure_peer(hashes, peer).await,
+            Self::Loader(l) => l.ensure_peer(hashes, peer).await,
             _ => Ok(()),
         }
     }
@@ -162,6 +212,8 @@ struct Torrent {
     /// Поле есть в qBittorrent 5.0 и новее; пока метаданных нет, приходит null.
     #[serde(default)]
     private: Option<bool>,
+    name: String,
+    progress: f64,
 }
 
 #[derive(Deserialize)]
@@ -263,11 +315,7 @@ impl Qbittorrent {
             .await?
             .json()
             .await?;
-        let torrents: Vec<Torrent> = self
-            .call("api/v2/torrents/info", &[], None)
-            .await?
-            .json()
-            .await?;
+        let torrents = self.info().await?;
         ensure!(
             !prefs.random_port && prefs.listen_port != 0,
             "в qBittorrent включён случайный порт, задайте постоянный"
@@ -288,6 +336,29 @@ impl Qbittorrent {
                 .filter_map(|t| parse_hash(&t.hash).ok())
                 .collect(),
         })
+    }
+
+    async fn info(&self) -> Result<Vec<Torrent>> {
+        let r = self.call("api/v2/torrents/info", &[], None).await?;
+        Ok(r.json().await?)
+    }
+
+    async fn torrents(&self) -> Result<Vec<LocalTorrent>> {
+        let all = self.info().await?.into_iter();
+        Ok(all
+            .map(|t| LocalTorrent {
+                hash: t.hash.to_ascii_lowercase(),
+                name: t.name,
+                progress: Some(t.progress),
+            })
+            .collect())
+    }
+
+    /// Torrent-файла ещё нет, пока qBittorrent сам не получил описание раздачи.
+    async fn export(&self, hash: &str) -> Option<Vec<u8>> {
+        let query = [("hash", hash)];
+        let r = self.call("api/v2/torrents/export", &query, None).await;
+        Some(r.ok()?.bytes().await.ok()?.to_vec())
     }
 
     /// Клиент, привязанный к интерфейсу (обычно VPN), доступен только по его адресу.

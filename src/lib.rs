@@ -3,6 +3,7 @@
 pub mod client;
 pub mod deploy;
 pub mod engine;
+pub mod loader;
 pub mod log;
 pub mod net;
 pub mod relay;
