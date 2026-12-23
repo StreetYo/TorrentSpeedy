@@ -27,10 +27,12 @@ use serde::Serialize;
 
 use crate::{
     client::{LocalTorrent, NotRunning, Snapshot, TorrentClient},
+    i18n::{self, foreign},
     loader::{Ask, Loader, MAX_ANSWER, MAX_ASK, Report},
     relay::Relay,
     say,
     state::{DEFAULT_NAME, Friend, INVITE_SECRET_LEN, Offer, State, Store, clean_name, now},
+    t,
 };
 
 pub const PEER_ALPN: &[u8] = b"torrentspeedy/peer/1";
@@ -146,7 +148,7 @@ impl Node {
             store,
             client,
             client_error: Mutex::new(Some(ClientError {
-                text: "подключаюсь к торрент-клиенту".into(),
+                text: t!("подключаюсь к торрент-клиенту").to_string(),
                 stopped: false,
             })),
             relay_state: Mutex::default(),
@@ -245,7 +247,7 @@ impl Node {
     }
 
     fn notice(&self, text: String) {
-        say!("{text}");
+        say!(text);
         self.notices.lock().unwrap().push(text);
     }
 
@@ -285,8 +287,9 @@ impl Node {
             *self.available.lock().unwrap() = std::mem::replace(&mut snap.hashes, picked);
             let old = std::mem::replace(&mut *self.client_error.lock().unwrap(), error.clone());
             if old != error {
-                let text = error.as_ref().map_or("отвечает", |e| &*e.text);
-                say!("Клиент: {text}");
+                let ok = t!("отвечает").to_string();
+                let text = error.as_ref().map_or(&ok, |e| &e.text);
+                say!(t!("Клиент: {text}", text));
             }
             self.snapshot.send_if_modified(|old| {
                 let changed = *old != snap;
@@ -305,7 +308,10 @@ impl Node {
                     return;
                 };
                 if let Err(e) = node.handle_incoming(conn).await {
-                    say!("Входящее соединение отклонено: {e:#}");
+                    say!(t!(
+                        "Входящее соединение отклонено: {e}",
+                        e = format!("{e:#}")
+                    ));
                 }
             });
         }
@@ -319,7 +325,7 @@ impl Node {
         // Проверка по списку друзей стоит до любых данных в обе стороны.
         let Some(friend) = self.store.load()?.friend(id).cloned() else {
             conn.close(CODE_DENIED.into(), b"denied");
-            bail!("ключа {} нет среди друзей", id.fmt_short());
+            bail!(t!("ключа {key} нет среди друзей", key = id.fmt_short()));
         };
         self.session(conn, friend).await;
         Ok(())
@@ -331,7 +337,7 @@ impl Node {
         let id = conn.remote_id();
         let (mut send, mut recv) = timeout(STEP_TIMEOUT, conn.accept_bi()).await??;
         let msg = timeout(STEP_TIMEOUT, recv.read_to_end(INVITE_SECRET_LEN + 256)).await??;
-        ensure!(msg.len() >= INVITE_SECRET_LEN, "неверное приглашение");
+        ensure!(msg.len() >= INVITE_SECRET_LEN, t!("неверное приглашение"));
         let (secret, name) = msg.split_at(INVITE_SECRET_LEN);
         let secret = secret.try_into()?;
         let name = clean_name(&String::from_utf8_lossy(name));
@@ -355,15 +361,15 @@ impl Node {
         let _ = timeout(STEP_TIMEOUT, conn.closed()).await;
         ensure!(
             accepted,
-            "приглашение неверное, использованное или просроченное"
+            t!("приглашение неверное, использованное или просроченное")
         );
-        self.notice(format!("Новый друг: {name}"));
+        self.notice(t!("Новый друг: {name}", name));
         Ok(())
     }
 
     /// Имя друга, если он принял. `None`: явно отказал. Ошибка: связи не было, можно повторить.
     async fn use_invite(&self, friend: &Friend) -> Result<Option<String>> {
-        let secret = friend.pending.context("нет приглашения")?;
+        let secret = friend.pending.context(t!("нет приглашения"))?;
         let conn = timeout(DIAL_TIMEOUT, self.endpoint.connect(friend.id, INVITE_ALPN)).await??;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(&secret).await?;
@@ -374,7 +380,7 @@ impl Node {
         match &reply[..] {
             [1, name @ ..] => Ok(Some(clean_name(&String::from_utf8_lossy(name)))),
             [0] => Ok(None),
-            _ => bail!("непонятный ответ на приглашение"),
+            _ => bail!(t!("непонятный ответ на приглашение")),
         }
     }
 
@@ -402,7 +408,7 @@ impl Node {
                         }
                     }
                 }
-                Err(e) => say!("Не прочитать список друзей: {e:#}"),
+                Err(e) => say!(t!("Не прочитать список друзей: {e}", e = format!("{e:#}"))),
             }
             sleep(POLL).await;
         }
@@ -414,23 +420,26 @@ impl Node {
                 Ok(Some(name)) => {
                     let saved = self.store.update(|s| {
                         // Имя, которое пользователь дал другу сам, не меняем.
-                        let rest = friend.name.strip_prefix(DEFAULT_NAME);
-                        if rest.is_some_and(|r| r.is_empty() || r.starts_with('-')) {
+                        let rest = |own| friend.name.strip_prefix(own);
+                        let ours = i18n::in_all(DEFAULT_NAME).filter_map(rest);
+                        if { ours }.any(|r| r.is_empty() || r.starts_with('-')) {
                             s.rename_friend(friend.id, &name);
                         }
                         let f = s.friends.iter_mut().find(|f| f.id == friend.id);
-                        let f = f.context("друг уже удалён")?;
+                        let f = f.context(t!("друг уже удалён"))?;
                         f.pending = None;
                         Ok(f.clone())
                     });
                     match saved {
                         Ok(f) => friend = f,
-                        Err(e) => return say!("Не сохранить друга: {e:#}"),
+                        Err(e) => return say!(t!("Не сохранить друга: {e}", e = format!("{e:#}"))),
                     }
-                    self.notice(format!("Новый друг: {}", friend.name));
+                    self.notice(t!("Новый друг: {name}", name = friend.name));
                 }
                 Ok(None) => {
-                    self.notice("Приглашение уже не действует, попросите у друга новое".into());
+                    self.notice(
+                        t!("Приглашение уже не действует, попросите у друга новое").to_string(),
+                    );
                     let _ = self
                         .store
                         .update(|s| Ok(s.remove_friend(&friend.id.to_string())));
@@ -456,7 +465,7 @@ impl Node {
             .denied
             .swap(denied, Ordering::Relaxed);
         if denied && !before {
-            say!("{}: удалил нас из друзей", friend.name);
+            say!(t!("{name}: удалил нас из друзей", name = friend.name));
         }
         if matches!(hello, Ok(Ok(_))) {
             self.session(conn, friend).await;
@@ -489,10 +498,10 @@ impl Node {
         };
         match old {
             Some(old) => old.conn.close(CODE_REPLACED.into(), b"replaced"),
-            None => say!("{}: на связи", friend.name),
+            None => say!(t!("{name}: на связи", name = friend.name)),
         }
         let reason = match self.serve(&conn, &friend).await {
-            Ok(()) => "соединение закрыто".to_string(),
+            Ok(()) => t!("соединение закрыто").to_string(),
             Err(e) => format!("{e:#}"),
         };
         conn.close(CODE_BYE.into(), b"bye");
@@ -502,7 +511,11 @@ impl Node {
             .is_some_and(|c| c.conn.stable_id() == conn.stable_id())
         {
             sessions.remove(&friend.id);
-            say!("{}: не в сети ({reason})", friend.name);
+            say!(t!(
+                "{name}: не в сети ({reason})",
+                name = friend.name,
+                reason
+            ));
         }
     }
 
@@ -513,7 +526,7 @@ impl Node {
             loop {
                 snapshot.changed().await?;
                 let now = friend_ip(&snapshot.borrow_and_update(), friend.slot);
-                ensure!(now == ip, "у торрент-клиента сменился сетевой адрес");
+                ensure!(now == ip, t!("у торрент-клиента сменился сетевой адрес"));
             }
         };
         let traffic = self.traffic(friend.id);
@@ -531,7 +544,7 @@ impl Node {
             sleep(POLL).await;
             ensure!(
                 self.store.load()?.friend(friend.id).is_some(),
-                "удалён из друзей"
+                t!("удалён из друзей")
             );
         }
     }
@@ -574,7 +587,7 @@ impl Node {
         traffic: Arc<Traffic>,
     ) -> Result<()> {
         let listen = self.snapshot.borrow().listen;
-        let target = SocketAddr::V4(listen.context("порт раздачи неизвестен")?);
+        let target = SocketAddr::V4(listen.context(t!("порт раздачи неизвестен"))?);
         // Свой исходящий адрес на каждого друга: клиент видит разные IP.
         let socket = TcpSocket::new_v4()?;
         let tcp = match socket.bind((ip, 0).into()) {
@@ -608,7 +621,7 @@ impl Node {
             let mine = snapshot.borrow_and_update().hashes.clone();
             let (common, friend_adds) = timeout(STEP_TIMEOUT, self.ask_sync(conn, &mine))
                 .await
-                .context("друг не отвечает")??;
+                .context(t!("друг не отвечает"))??;
 
             // Раздачу остановили, удалили или перестали ускорять: обмен по ней сразу прекращается.
             doors.retain(|hash, _| common.contains(hash));
@@ -627,24 +640,28 @@ impl Node {
                     .add_friend_to(&common, &mut doors, conn, friend, ip, traffic)
                     .await
             {
-                say!("{}: не добавить пира: {e:#}", friend.name);
+                say!(t!(
+                    "{name}: не добавить пира: {e}",
+                    name = friend.name,
+                    e = format!("{e:#}")
+                ));
             }
             let nobody = !common.is_empty() && me == Adds::No && friend_adds == Adds::No;
             traffic.nobody_adds.store(nobody, Ordering::Relaxed);
             traffic.common.store(common.len(), Ordering::Relaxed);
 
-            let mb = |n: &AtomicU64| n.load(Ordering::Relaxed) as f64 / 1e6;
-            let line = format!(
-                "{}: {}, общих раздач {}, соединений {}, от друга {:.1} МБ, другу {:.1} МБ",
-                friend.name,
-                path_name(conn),
-                common.len(),
-                traffic.tunnels.load(Ordering::Relaxed),
-                mb(&traffic.down),
-                mb(&traffic.up),
+            let mb = |n: &AtomicU64| format!("{:.1}", n.load(Ordering::Relaxed) as f64 / 1e6);
+            let line = t!(
+                "{name}: {path}, общих раздач {common}, соединений {links}, от друга {down} МБ, другу {up} МБ",
+                name = friend.name,
+                path = path_name(conn),
+                common = common.len(),
+                links = traffic.tunnels.load(Ordering::Relaxed),
+                down = mb(&traffic.down),
+                up = mb(&traffic.up),
             );
             if line != last {
-                say!("{line}");
+                say!(line);
                 last = line;
             }
         }
@@ -692,7 +709,8 @@ impl Node {
         mine: &BTreeSet<String>,
     ) -> Result<(BTreeSet<String>, Adds)> {
         let mut nonce = [0u8; 32];
-        getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
+        getrandom::fill(&mut nonce)
+            .map_err(|e| anyhow::anyhow!(t!("нет случайных чисел: {e}", e)))?;
         let tags = tag_all(&nonce, mine);
         let mut msg = vec![STREAM_SYNC];
         msg.extend_from_slice(&nonce);
@@ -702,7 +720,7 @@ impl Node {
         send.write_all(&msg).await?;
         send.finish()?;
         let reply = recv.read_to_end(1 + MAX_TORRENTS * TAG_LEN).await?;
-        let (adds, matched) = reply.split_first().context("пустой ответ")?;
+        let (adds, matched) = reply.split_first().context(t!("пустой ответ"))?;
         let common = parse_tags(matched)?
             .iter()
             .filter_map(|t| tags.get(t).cloned())
@@ -712,7 +730,7 @@ impl Node {
 
     async fn answer_sync(&self, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
         let msg = timeout(STEP_TIMEOUT, recv.read_to_end(32 + MAX_TORRENTS * TAG_LEN)).await??;
-        ensure!(msg.len() >= 32, "короткий запрос");
+        ensure!(msg.len() >= 32, t!("короткий запрос"));
         let (nonce, theirs) = msg.split_at(32);
         let mine = self.snapshot.borrow().hashes.clone();
         let mine = tag_all(nonce.try_into()?, &mine);
@@ -757,7 +775,7 @@ impl Node {
         }
         match report {
             Ok(report) => drop(self.reports.lock().unwrap().insert(id, report)),
-            Err(e) => say!("Сервер не ответил: {e:#}"),
+            Err(e) => say!(t!("Сервер не ответил: {e}", e = format!("{e:#}"))),
         }
     }
 
@@ -772,7 +790,7 @@ impl Node {
 
     /// Передаёт просьбу серверу, если он на связи.
     pub async fn tell_loader(&self, id: EndpointId, ask: &Ask) -> Result<()> {
-        let conn = self.connection(id).context("сервер не в сети")?;
+        let conn = self.connection(id).context(t!("сервер не в сети"))?;
         let report = self.ask_loader(&conn, ask).await?;
         self.reports.lock().unwrap().insert(id, report);
         Ok(())
@@ -786,9 +804,14 @@ impl Node {
             send.finish()?;
             anyhow::Ok(recv.read_to_end(MAX_ANSWER).await?)
         });
-        let reply = reply.await.context("сервер не отвечает")??;
+        let reply = reply.await.context(t!("сервер не отвечает"))??;
         let answer: std::result::Result<Report, String> = serde_json::from_slice(&reply)?;
-        answer.map_err(anyhow::Error::msg)
+        // Сервер отвечает по-русски, переводим у себя.
+        let mut report = answer.map_err(|e| anyhow::Error::msg(foreign(&e)))?;
+        for job in &mut report.jobs {
+            job.error = job.error.as_deref().map(foreign);
+        }
+        Ok(report)
     }
 
     fn loader(&self) -> Option<&Loader> {
@@ -807,7 +830,7 @@ impl Node {
         let ask = timeout(LOADER_TIMEOUT, recv.read_to_end(MAX_ASK)).await??;
         let answer = match serde_json::from_slice(&ask) {
             Ok(ask) => self.obey(id, ask).await.map_err(|e| format!("{e:#}")),
-            Err(_) => Err("сервер не понял просьбу, обновите его".into()),
+            Err(_) => Err(t!("сервер не понял просьбу, обновите его").to_string()),
         };
         send.write_all(&serde_json::to_vec(&answer)?).await?;
         send.finish()?;
@@ -816,17 +839,17 @@ impl Node {
 
     /// Сюда попадают только те, кого владелец пустил: остальным соединение закрывается сразу.
     async fn obey(&self, id: EndpointId, ask: Ask) -> Result<Report> {
-        let loader = self.loader().context("это не сервер")?;
+        let loader = self.loader().context(t!("это не сервер"))?;
         // Право могли забрать уже после того, как соединение открылось.
         let state = self.store.load()?;
-        ensure!(state.friend(id).is_some(), "доступ закрыт");
+        ensure!(state.friend(id).is_some(), t!("доступ закрыт"));
         let owner = state.owner == Some(id);
         match ask {
             Ask::List => {}
             Ask::Add { hash, source } => loader.add(id, &hash, source).await?,
             Ask::Remove { hash } => loader.remove(id, owner, &hash).await?,
             Ask::Members(members) => {
-                ensure!(owner, "права меняет только владелец сервера");
+                ensure!(owner, t!("права меняет только владелец сервера"));
                 let gone = self.store.update(|s| s.set_members(&members))?;
                 self.cut_off(&gone);
                 loader.forget(&gone).await?;
@@ -874,13 +897,18 @@ impl Node {
         }
         self.store.update(news)?;
         for host in added {
-            self.notice(format!(
-                "{}: теперь можно качать через сервер {host}",
-                friend.name
+            self.notice(t!(
+                "{name}: теперь можно качать через сервер {host}",
+                name = friend.name,
+                host
             ));
         }
         for host in removed {
-            self.notice(format!("{}: доступ к серверу {host} закрыт", friend.name));
+            self.notice(t!(
+                "{name}: доступ к серверу {host} закрыт",
+                name = friend.name,
+                host
+            ));
         }
         Ok(())
     }
@@ -889,7 +917,7 @@ impl Node {
     pub async fn load_through(&self, id: EndpointId, hash: &str) -> Result<()> {
         // Приватных раздач здесь нет, поэтому на сервер они не попадут.
         let known = self.available.lock().unwrap().contains(hash);
-        ensure!(known, "эту раздачу нельзя качать через сервер");
+        ensure!(known, t!("эту раздачу нельзя качать через сервер"));
         let ask = Ask::Add {
             hash: hash.into(),
             source: self.client.source(hash).await?,
@@ -915,7 +943,7 @@ fn tag_all(nonce: &[u8; 32], hashes: &BTreeSet<String>) -> HashMap<Tag, String> 
 }
 
 fn parse_tags(b: &[u8]) -> Result<HashSet<Tag>> {
-    ensure!(b.len().is_multiple_of(TAG_LEN), "неверная длина списка");
+    ensure!(b.len().is_multiple_of(TAG_LEN), t!("неверная длина списка"));
     Ok(b.as_chunks::<TAG_LEN>().0.iter().copied().collect())
 }
 
@@ -962,7 +990,7 @@ impl Door {
             Ok(l) => l,
             Err(_) => TcpListener::bind((addr.ip(), 0))
                 .await
-                .context("не открыть локальный порт")?,
+                .context(t!("не открыть локальный порт"))?,
         };
         let addr = listener.local_addr()?;
         let mut tasks = JoinSet::new();
@@ -1076,10 +1104,13 @@ fn selected_path(conn: &Connection) -> Option<TransportAddr> {
 fn path_name(conn: &Connection) -> String {
     match selected_path(conn) {
         Some(TransportAddr::Relay(url)) => {
-            format!("через relay {}", url.host_str().unwrap_or_default())
+            t!(
+                "через relay {host}",
+                host = url.host_str().unwrap_or_default()
+            )
         }
-        Some(_) => "напрямую".into(),
-        None => "путь выбирается".into(),
+        Some(_) => t!("напрямую").to_string(),
+        None => t!("путь выбирается").to_string(),
     }
 }
 

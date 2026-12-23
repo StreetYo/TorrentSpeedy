@@ -18,6 +18,7 @@ use tokio::{net::TcpStream, time::timeout};
 use crate::{
     loader::{Loader, Source},
     state::ClientConfig,
+    t,
     utorrent::Utorrent,
 };
 
@@ -31,7 +32,7 @@ fn password_entry(url: &str) -> Result<keyring::Entry> {
 pub fn save_password(url: &str, password: &str) -> Result<()> {
     password_entry(url)?
         .set_password(password)
-        .context("не сохранить пароль в хранилище Windows")
+        .context(t!("не сохранить пароль в хранилище Windows"))
 }
 
 fn stored_password(url: &str) -> Option<String> {
@@ -46,7 +47,7 @@ pub struct WrongPassword;
 
 impl std::fmt::Display for WrongPassword {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("qBittorrent не принял логин или пароль")
+        t!("qBittorrent не принял логин или пароль").fmt(f)
     }
 }
 
@@ -170,12 +171,13 @@ impl TorrentClient {
 
 /// У таких клиентов нет API, поэтому проверяем, что порт раздачи вообще отвечает.
 async fn probe(snapshot: Snapshot) -> Result<Snapshot> {
-    let addr = snapshot.listen.context("порт раздачи неизвестен")?;
+    let addr = snapshot.listen.context(t!("порт раздачи неизвестен"))?;
     let open = timeout(Duration::from_secs(2), TcpStream::connect(addr)).await;
     if !matches!(open, Ok(Ok(_))) {
         let port = addr.port();
-        bail!(NotRunning(format!(
-            "торрент-клиент не запущен: порт {port} не отвечает"
+        bail!(NotRunning(t!(
+            "торрент-клиент не запущен: порт {port} не отвечает",
+            port
         )));
     }
     Ok(snapshot)
@@ -280,14 +282,18 @@ impl Qbittorrent {
             };
             let r = match req.send().await {
                 Ok(r) => r,
-                Err(e) if e.is_connect() => bail!(NotRunning("qBittorrent не запущен".into())),
-                Err(e) => return Err(e).context("qBittorrent не отвечает"),
+                Err(e) if e.is_connect() => {
+                    bail!(NotRunning(t!("qBittorrent не запущен").to_string()))
+                }
+                Err(e) => return Err(e).context(t!("qBittorrent не отвечает")),
             };
             if r.status() == StatusCode::FORBIDDEN && attempt == 0 {
                 self.login().await?;
                 continue;
             }
-            return r.error_for_status().context("qBittorrent вернул ошибку");
+            return r
+                .error_for_status()
+                .context(t!("qBittorrent вернул ошибку"));
         }
         unreachable!("вторая попытка всегда возвращает результат")
     }
@@ -299,8 +305,10 @@ impl Qbittorrent {
             let major = version.trim_start_matches('v').split('.').next();
             ensure!(
                 major.and_then(|m| m.parse().ok()).unwrap_or(0) >= 5,
-                "нужен qBittorrent 5.0 или новее, сейчас {}",
-                version.trim()
+                t!(
+                    "нужен qBittorrent 5.0 или новее, сейчас {version}",
+                    version = version.trim()
+                )
             );
             self.version_ok.store(true, Ordering::Relaxed);
         }
@@ -317,11 +325,11 @@ impl Qbittorrent {
         let torrents = self.info().await?;
         ensure!(
             !prefs.random_port && prefs.listen_port != 0,
-            "в qBittorrent включён случайный порт, задайте постоянный"
+            t!("в qBittorrent включён случайный порт, задайте постоянный")
         );
         ensure!(
             Some(prefs.listen_port) != self.base.port_or_known_default(),
-            "порт раздачи совпадает с портом Web API"
+            t!("порт раздачи совпадает с портом Web API")
         );
         Ok(Snapshot {
             listen: Some(SocketAddrV4::new(
@@ -378,7 +386,10 @@ impl Qbittorrent {
             .await?;
         addrs.iter().find_map(|a| a.parse().ok()).with_context(|| {
             let name = &prefs.current_interface_name;
-            format!("в qBittorrent выбран интерфейс {name}, но он выключен (VPN не подключён?)")
+            t!(
+                "в qBittorrent выбран интерфейс {name}, но он выключен (VPN не подключён?)",
+                name
+            )
         })
     }
 
@@ -404,15 +415,15 @@ fn is_active(state: &str) -> bool {
 
 /// Web API разрешён только на этом компьютере.
 pub fn local_url(url: &str) -> Result<Url> {
-    let mut url = Url::parse(url).context("неверный адрес Web API")?;
+    let mut url = Url::parse(url).context(t!("неверный адрес Web API"))?;
     ensure!(
         url.scheme() == "http"
             && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")),
-        "Web API должен быть на этом компьютере, например http://127.0.0.1:8080"
+        t!("Web API должен быть на этом компьютере, например http://127.0.0.1:8080")
     );
     ensure!(
         url.username().is_empty() && url.password().is_none(),
-        "не указывайте пароль в адресе"
+        t!("не указывайте пароль в адресе")
     );
     if !url.path().ends_with('/') {
         url.set_path(&format!("{}/", url.path()));
@@ -429,7 +440,7 @@ pub fn parse_hash(s: &str) -> Result<String> {
     };
     ensure!(
         h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()),
-        "нужен info_hash из 40 символов 0-9 a-f или magnet-ссылка с ним"
+        t!("нужен info_hash из 40 символов 0-9 a-f или magnet-ссылка с ним")
     );
     Ok(h.into())
 }

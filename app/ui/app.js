@@ -3,13 +3,51 @@ const { invoke } = window.__TAURI__.core;
 const $ = (id) => document.getElementById(id);
 const CLIENTS = { qbittorrent: "qBittorrent", utorrent: "µTorrent", manual: "Другая программа" };
 
-const plural = new Intl.PluralRules("ru");
-const count = (n, one, few, many) => `${n} ${{ one, few }[plural.select(n)] ?? many}`;
-const number = new Intl.NumberFormat("ru", { maximumFractionDigits: 1 });
-function size(bytes) {
-  const [div, unit] = bytes >= 1e9 ? [1e9, "ГБ"] : bytes >= 1e6 ? [1e6, "МБ"] : [1e3, "КБ"];
-  return `${number.format(bytes / div)} ${unit}`;
+// ---- языки ----
+
+let language = { code: "ru", all: [], texts: {} };
+const find = (key) => language.texts[key] ?? key;
+const put = (text, args) => text.replace(/\{(\w+)\}/g, (_, name) => args[name]);
+
+/** Перевод на язык программы. Ключ: сам русский текст, поэтому здесь он всегда пишется целиком. */
+const tr = (key, args = {}) => put(find(key), args);
+
+const FORMS = ["zero", "one", "two", "few", "many", "other"];
+/** То же для текста с числом. Формы записаны через «|» в порядке `FORMS`, лишние пропущены. */
+function count(n, key, args = {}) {
+  const rules = new Intl.PluralRules(language.code);
+  const used = FORMS.filter((f) => rules.resolvedOptions().pluralCategories.includes(f));
+  const forms = find(key).split("|");
+  return put(forms[used.indexOf(rules.select(n))] ?? forms.at(-1), { n, ...args });
 }
+
+/** Переводит разметку: в `index.html` лежат русские тексты. */
+function translatePage() {
+  document.documentElement.lang = language.code;
+  const texts = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  while (texts.nextNode()) {
+    const node = texts.currentNode;
+    const key = node.data.trim();
+    if (key) node.data = node.data.replace(key, () => tr(key));
+  }
+  for (const el of document.querySelectorAll("[aria-label]")) el.ariaLabel = tr(el.ariaLabel);
+  for (const id of ["setup-lang", "settings-lang"]) {
+    $(id).replaceChildren(...language.all.map(([code, name]) => new Option(name, code)));
+    $(id).value = language.code;
+  }
+}
+
+/** Проще всего показать всё на новом языке, открыв страницу заново. */
+async function changeLanguage(code) {
+  await invoke("language", { new: code });
+  location.reload();
+}
+
+function size(bytes) {
+  const n = (div) => ({ n: new Intl.NumberFormat(language.code, { maximumFractionDigits: 1 }).format(bytes / div) });
+  return bytes >= 1e9 ? tr("{n} ГБ", n(1e9)) : bytes >= 1e6 ? tr("{n} МБ", n(1e6)) : tr("{n} КБ", n(1e3));
+}
+const perSecond = (bytes) => tr("{size}/с", { size: size(bytes) });
 
 const capital = (t) => (t.startsWith("qB") ? t : t.charAt(0).toUpperCase() + t.slice(1));
 
@@ -77,12 +115,12 @@ function speed(f, now) {
 }
 
 function friendText(f) {
-  if (f.pending) return ["wait", "Ждёт, пока друг будет в сети"];
-  if (!f.online && f.denied) return ["bad", "Удалил вас из друзей. Попросите новое приглашение"];
-  if (!f.online) return ["", "Не в сети"];
-  if (f.nobody_adds) return ["wait", "Есть общие раздачи, но обмен не начнётся: хотя бы одному из вас нужен qBittorrent"];
-  const path = { direct: "В сети, напрямую", relay: "В сети, через сервер" }[f.path] ?? "Соединяюсь";
-  return ["ok", `${path}. ${f.common ? `Общих раздач: ${f.common}` : "Общих раздач нет"}`];
+  if (f.pending) return ["wait", tr("Ждёт, пока друг будет в сети")];
+  if (!f.online && f.denied) return ["bad", tr("Удалил вас из друзей. Попросите новое приглашение")];
+  if (!f.online) return ["", tr("Не в сети")];
+  if (f.nobody_adds) return ["wait", tr("Есть общие раздачи, но обмен не начнётся: хотя бы одному из вас нужен qBittorrent")];
+  const path = { direct: tr("В сети, напрямую"), relay: tr("В сети, через сервер") }[f.path] ?? tr("Соединяюсь");
+  return ["ok", `${path}. ${f.common ? tr("Общих раздач: {n}", { n: f.common }) : tr("Общих раздач нет")}`];
 }
 
 /** Друг или сервер на главном экране. */
@@ -91,11 +129,11 @@ function drawPeer(row, peer, name, [state, text], open) {
   row.querySelector("button").onclick = open;
   row.querySelector(".dot").className = `dot ${state}`;
   row.querySelector("b").textContent = name;
-  const total = peer.down + peer.up >= 1e5 ? `\nПолучено ${size(peer.down)}, отдано ${size(peer.up)}` : "";
+  const total = peer.down + peer.up >= 1e5 ? `\n${tr("Получено {down}, отдано {up}", { down: size(peer.down), up: size(peer.up) })}` : "";
   row.querySelector("small").textContent = text + total;
   const lines = [];
-  if (v.vd > 1000) lines.push(`↓ ${size(v.vd)}/с`);
-  if (v.vu > 1000) lines.push(`↑ ${size(v.vu)}/с`);
+  if (v.vd > 1000) lines.push(`↓ ${perSecond(v.vd)}`);
+  if (v.vu > 1000) lines.push(`↑ ${perSecond(v.vu)}`);
   row.querySelector(".speed").textContent = peer.online ? lines.join("\n") : "";
 }
 
@@ -109,13 +147,13 @@ function drawFriends({ friends, loaders }) {
 }
 
 function loaderText(l) {
-  const from = l.from === null ? "" : `Владелец: ${l.from}. `;
-  if (!view.running) return ["", `${from}Проверю, когда включите`];
-  if (!l.online) return l.denied ? ["bad", "Сервер вас больше не пускает"] : ["", `${from}Не в сети`];
+  const from = l.from === null ? "" : `${tr("Владелец: {name}.", { name: l.from })} `;
+  if (!view.running) return ["", from + tr("Проверю, когда включите")];
+  if (!l.online) return l.denied ? ["bad", tr("Сервер вас больше не пускает")] : ["", from + tr("Не в сети")];
   const jobs = l.report?.jobs ?? [];
   const going = jobs.filter((j) => j.state !== "ready" && !j.error).length;
-  return ["ok", from + (going ? `Качает ${count(going, "раздачу", "раздачи", "раздач")}`
-    : jobs.length ? `Скачано ${count(jobs.length, "раздача", "раздачи", "раздач")}` : "Готов качать")];
+  return ["ok", from + (going ? count(going, "Качает {n} раздачу|Качает {n} раздачи|Качает {n} раздач")
+    : jobs.length ? count(jobs.length, "Скачана {n} раздача|Скачано {n} раздачи|Скачано {n} раздач") : tr("Готов качать"))];
 }
 
 /** Пока клиент открывается, повторно запускать его не предлагаем. */
@@ -123,25 +161,25 @@ let launchedAt = -Infinity;
 function drawClient(c, running) {
   const starting = c.can_launch && performance.now() - launchedAt < START_LIMIT;
   $("client-launch").hidden = !c.can_launch || starting;
-  $("client-name").textContent = CLIENTS[c.kind];
-  let state = "", text = "Проверю, когда включите";
-  if (starting) [state, text] = ["wait", `Запускаю ${CLIENTS[c.kind]}…`];
-  else if (c.can_launch) [state, text] = ["bad", "Не запущен"];
+  $("client-name").textContent = tr(CLIENTS[c.kind]);
+  let state = "", text = tr("Проверю, когда включите");
+  if (starting) [state, text] = ["wait", tr("Запускаю {name}…", { name: tr(CLIENTS[c.kind]) })];
+  else if (c.can_launch) [state, text] = ["bad", tr("Не запущен")];
   else if (running && c.error) [state, text] = ["bad", capital(c.error)];
   else if (running) {
     state = "ok";
     text = c.torrents
-      ? `Готово к обмену: ${count(c.torrents, "раздача", "раздачи", "раздач")}`
-      : "Нет активных раздач. С закрытых трекеров не считаются";
+      ? count(c.torrents, "Готово к обмену: {n} раздача|Готово к обмену: {n} раздачи|Готово к обмену: {n} раздач")
+      : tr("Нет активных раздач. С закрытых трекеров не считаются");
   }
   $("client").querySelector(".dot").className = `dot ${state}`;
   $("client-text").textContent = text;
 }
 
 function choiceText({ only_chosen, running, client }) {
-  if (!only_chosen) return "Все раздачи";
-  if (!running || client.active === null) return "Только выбранные раздачи";
-  return client.active ? `Только выбранные: ${client.active} из ${client.torrents}` : "Ничего не выбрано, обмена с друзьями не будет";
+  if (!only_chosen) return tr("Все раздачи");
+  if (!running || client.active === null) return tr("Только выбранные раздачи");
+  return client.active ? tr("Только выбранные: {n} из {all}", { n: client.active, all: client.torrents }) : tr("Ничего не выбрано, обмена с друзьями не будет");
 }
 
 function drawHome() {
@@ -150,25 +188,25 @@ function drawHome() {
   if (!busy) {
     document.body.classList.toggle("on", running);
     $("switch").setAttribute("aria-checked", running);
-    $("hero-title").textContent = running ? "Включено" : "Выключено";
+    $("hero-title").textContent = running ? tr("Включено") : tr("Выключено");
     const online = friends.filter((f) => f.online).length;
     $("hero-text").textContent = error ? capital(error)
-      : !running ? "Друзья сейчас не могут подключиться к вам"
-      : !friends.length ? "Осталось добавить друга"
-      : `В сети ${online} из ${count(friends.length, "друга", "друзей", "друзей")}`;
+      : !running ? tr("Друзья сейчас не могут подключиться к вам")
+      : !friends.length ? tr("Осталось добавить друга")
+      : count(friends.length, "В сети {online} из {n} друга|В сети {online} из {n} друзей|В сети {online} из {n} друзей", { online });
   }
   drawClient(view.client, running);
   $("choice-text").textContent = choiceText(view);
   drawFriends(view);
   const states = {
-    connecting: "подключаюсь",
-    own: "работает",
-    fallback: "не отвечает, пока работают общие",
-    denied: "не пускает, попросите новый код",
+    connecting: tr("подключаюсь"),
+    own: tr("работает"),
+    fallback: tr("не отвечает, пока работают общие"),
+    denied: tr("не пускает, попросите новый код"),
   };
   const { servers } = view;
-  const name = servers.length > 1 ? `Свои серверы (${servers.length})` : `Сервер ${servers[0]}`;
-  $("open-servers").textContent = !servers.length ? "Серверы: общие"
+  const name = servers.length > 1 ? tr("Свои серверы ({n})", { n: servers.length }) : tr("Сервер {host}", { host: servers[0] });
+  $("open-servers").textContent = !servers.length ? tr("Серверы: общие")
     : running ? `${name}: ${states[view.server_state]}` : name;
 }
 
@@ -191,8 +229,8 @@ function drawUpdate() {
   const going = progress !== null;
   $("update").hidden = !available && !going;
   $("update-go").hidden = going;
-  $("update-text").textContent = !going ? `Вышла версия ${available}`
-    : progress < 100 ? `Скачиваю обновление: ${progress}%` : "Устанавливаю, программа сейчас перезапустится";
+  $("update-text").textContent = !going ? tr("Вышла версия {version}", { version: available })
+    : progress < 100 ? tr("Скачиваю обновление: {n}%", { n: progress }) : tr("Устанавливаю, программа сейчас перезапустится");
 }
 $("update-go").onclick = (e) => run(e.currentTarget, null, () => invoke("install_update"));
 
@@ -200,7 +238,7 @@ $("switch").onclick = async () => {
   const on = !view.running;
   busy = true;
   $("switch").setAttribute("aria-checked", on);
-  $("hero-text").textContent = on ? "Включаю…" : "Выключаю…";
+  $("hero-text").textContent = on ? tr("Включаю…") : tr("Выключаю…");
   await run($("switch"), null, () => invoke("set_enabled", { on }));
   busy = false;
   await refresh();
@@ -218,7 +256,7 @@ async function openSetup() {
   for (const [kind, [yes, no]] of Object.entries(notes)) {
     const el = $(`choice-${kind}`);
     el.querySelector("input").disabled = !has(kind);
-    el.querySelector("small").textContent = has(kind) ? yes : no;
+    el.querySelector("small").textContent = tr(has(kind) ? yes : no);
   }
   const current = view.client;
   const kind = current?.kind ?? found[0]?.kind ?? "manual";
@@ -230,6 +268,7 @@ async function openSetup() {
   }
   $("setup-name").value = view.name || (await invoke("suggested_name"));
   $("setup-cancel").hidden = !current;
+  $("setup-lang").hidden = Boolean(current); // потом язык меняют в настройках
   $("setup-error").textContent = "";
   drawManual();
   show("setup");
@@ -240,6 +279,7 @@ function drawManual() {
   $("manual").hidden = chosen() !== "manual";
 }
 $("setup-form").onchange = drawManual;
+$("setup-lang").onchange = (e) => run(e.currentTarget, "setup-error", () => changeLanguage($("setup-lang").value));
 $("setup-cancel").onclick = () => (show("home"), drawHome());
 $("client-change").onclick = () => openSetup();
 $("client-launch").onclick = async (e) => {
@@ -259,15 +299,15 @@ async function finishSetup() {
 }
 
 $("setup-form").onsubmit = (e) => run(submitter(e), "setup-error", async () => {
-  if (!chosen()) throw "выберите программу";
+  if (!chosen()) throw tr("выберите программу");
   await invoke("set_name", { name: $("setup-name").value });
   if (chosen() === "qbittorrent") return connectQb();
   if (chosen() === "utorrent") await invoke("use_utorrent");
   else {
     const links = $("manual-links").value.split("\n").map((l) => l.trim()).filter(Boolean);
     const port = Number($("manual-port").value);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) throw "укажите порт от 1 до 65535";
-    if (!links.length) throw "добавьте хотя бы одну magnet-ссылку";
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw tr("укажите порт от 1 до 65535");
+    if (!links.length) throw tr("добавьте хотя бы одну magnet-ссылку");
     await invoke("use_manual", { port, links });
   }
   await finishSetup();
@@ -287,7 +327,7 @@ async function connectQb(password = null, reset = false) {
   $("qb-error").textContent = "";
   $("qb-password").hidden = true;
   $("qb-wait").hidden = false;
-  $("qb-text").textContent = "Проверяю qBittorrent…";
+  $("qb-text").textContent = tr("Проверяю qBittorrent…");
   try {
     while (me === qbRun) {
       const step = await invoke("connect_qbittorrent", { password, reset });
@@ -296,16 +336,16 @@ async function connectQb(password = null, reset = false) {
       if (step === "password") {
         $("qb-wait").hidden = true;
         $("qb-password").hidden = false;
-        if (password) $("qb-error").textContent = "Пароль не подошёл";
+        if (password) $("qb-error").textContent = tr("Пароль не подошёл");
         $("qb-pass").focus();
         return;
       }
       if (step === "starting") {
         reset = false; // настройки уже записаны, повторять не нужно
         since ||= performance.now();
-        if (performance.now() - since > START_LIMIT) throw "qBittorrent не отвечает. Откройте его и попробуйте ещё раз";
+        if (performance.now() - since > START_LIMIT) throw tr("qBittorrent не отвечает. Откройте его и попробуйте ещё раз");
       }
-      $("qb-text").textContent = QB_TEXT[step];
+      $("qb-text").textContent = tr(QB_TEXT[step]);
       await new Promise((r) => setTimeout(r, 1000));
     }
   } catch (e) {
@@ -341,13 +381,13 @@ async function copy(text, done) {
   try {
     await navigator.clipboard.writeText(text);
   } catch {
-    throw "не получилось скопировать, попробуйте ещё раз";
+    throw tr("не получилось скопировать, попробуйте ещё раз");
   }
   toast(done);
 }
 $("invite-copy").onclick = (e) => run(e.currentTarget, "invite-error", async () => {
   $("invite-code").select();
-  await copy($("invite-code").value, "Код скопирован, отправьте его другу");
+  await copy($("invite-code").value, tr("Код скопирован, отправьте его другу"));
   $("invite").close();
 });
 
@@ -359,7 +399,7 @@ $("open-join").onclick = $("server-add").onclick = () => {
 $("join-form").onsubmit = (e) => run(submitter(e), "join-error", async () => {
   const server = await invoke("enter_code", { code: $("join-code").value });
   $("join").close();
-  if (server) toast(`Сервер ${server} добавлен`);
+  if (server) toast(tr("Сервер {host} добавлен", { host: server }));
   await refresh();
   if (screen === "servers") drawServers();
 });
@@ -368,7 +408,7 @@ let opened = null;
 function openFriend(id) {
   opened = view.friends.find((f) => f.id === id);
   $("friend-name").value = opened.name;
-  $("friend-remove").textContent = "Удалить";
+  $("friend-remove").textContent = tr("Удалить");
   $("friend").showModal();
 }
 $("friend-form").onsubmit = (e) => run(submitter(e), null, async () => {
@@ -378,8 +418,8 @@ $("friend-form").onsubmit = (e) => run(submitter(e), null, async () => {
 });
 $("friend-remove").onclick = (e) => {
   const button = e.currentTarget;
-  if (button.textContent === "Удалить") {
-    button.textContent = "Точно удалить?";
+  if (button.textContent === tr("Удалить")) {
+    button.textContent = tr("Точно удалить?");
     return;
   }
   run(button, null, async () => {
@@ -410,8 +450,8 @@ function drawServers() {
     };
     row.querySelector("b").textContent = host;
     row.querySelector("button").onclick = () => openServer(host);
-    set("wait", "Проверяю…");
-    invoke("check_server", { host }).then(() => set("ok", "Работает"), (e) => set("bad", capital(String(e))));
+    set("wait", tr("Проверяю…"));
+    invoke("check_server", { host }).then(() => set("ok", tr("Работает")), (e) => set("bad", capital(String(e))));
     return row;
   }));
 }
@@ -420,25 +460,25 @@ let server = "";
 const ownLoader = (host) => view.loaders.find((l) => l.from === null && l.host === host);
 function openServer(host) {
   server = host;
-  $("server-loader").textContent = ownLoader(host) ? "Кто может качать через сервер" : "Включить загрузку торрентов";
+  $("server-loader").textContent = ownLoader(host) ? tr("Кто может качать через сервер") : tr("Включить загрузку торрентов");
   $("server-loader").hidden = false;
   $("server-name").textContent = host;
   $("server-error").textContent = "";
-  $("server-remove").textContent = "Удалить";
+  $("server-remove").textContent = tr("Удалить");
   $("server-copy").hidden = false;
   $("server").showModal();
 }
-const copyServer = async (host) => copy(await invoke("server_code", { host }), "Код сервера скопирован");
+const copyServer = async (host) => copy(await invoke("server_code", { host }), tr("Код сервера скопирован"));
 $("server-copy").onclick = (e) => run(e.currentTarget, "server-error", async () => {
   await copyServer(server);
   $("server").close();
 });
 $("server-remove").onclick = (e) => {
   const button = e.currentTarget;
-  if (button.textContent === "Удалить") {
-    button.textContent = "Точно удалить?";
+  if (button.textContent === tr("Удалить")) {
+    button.textContent = tr("Точно удалить?");
     $("server-copy").hidden = $("server-loader").hidden = true;
-    $("server-error").textContent = "Друзья, с которыми вы связаны через него, могут отключиться. На самом VPS ничего не изменится";
+    $("server-error").textContent = tr("Друзья, с которыми вы связаны через него, могут отключиться. На самом VPS ничего не изменится");
     return;
   }
   run(button, "server-error", async () => {
@@ -464,7 +504,7 @@ function drawAuth() {
   $("ssh-key-field").hidden = !byKey();
   $("ssh-key").required = byKey();
   $("ssh-password").required = !byKey();
-  $("ssh-password-label").textContent = byKey() ? "Пароль ключа, если он есть" : "Пароль";
+  $("ssh-password-label").textContent = byKey() ? tr("Пароль ключа, если он есть") : tr("Пароль");
 }
 $("install-form").onchange = drawAuth;
 
@@ -532,7 +572,7 @@ $("install-form").onsubmit = (e) => {
 };
 $("install-trust").onclick = (e) => lookAtServer(e.currentTarget);
 
-const lookAtServer = (button) => work(button, "install-form", "Смотрю, что уже есть на сервере…", false, async () => {
+const lookAtServer = (button) => work(button, "install-form", tr("Смотрю, что уже есть на сервере…"), false, async () => {
   found = await invoke("look_at_server", sshAccess());
   // Работающий сервер, к которому просили добавить загрузку: спрашивать не о чем.
   if (!found || (wanted === found.host && found.running && found.loader === "none")) openSetupPart(false);
@@ -549,8 +589,8 @@ function openFound() {
   const { host, running, loader } = found;
   $("found-host").textContent = host;
   $("found-text").textContent = running
-    ? `Можно просто подключить его, на сервере ничего не изменится. ${LOADER_TEXT[loader]}`.trim()
-    : "Но сейчас он не работает. Переустановите его: коды, которые вы отправили друзьям, останутся рабочими.";
+    ? `${tr("Можно просто подключить его, на сервере ничего не изменится.")} ${tr(LOADER_TEXT[loader])}`.trim()
+    : tr("Но сейчас он не работает. Переустановите его: коды, которые вы отправили друзьям, останутся рабочими.");
   $("found-take").checked = false;
   $("found-loader").hidden = !running || loader !== "other";
   $("found-connect").hidden = !running;
@@ -559,7 +599,7 @@ function openFound() {
 }
 $("found-again").onclick = () => openSetupPart(true);
 
-$("found-connect").onclick = (e) => work(e.currentTarget, "install-found", "Подключаюсь к серверу…", false, async () => {
+$("found-connect").onclick = (e) => work(e.currentTarget, "install-found", tr("Подключаюсь к серверу…"), false, async () => {
   const args = { ...sshAccess(), takeLoader: $("found-take").checked, progress: progress() };
   await installed(await invoke("connect_server", args));
 });
@@ -570,17 +610,19 @@ function openSetupPart(reinstall) {
   $("ssh-host").value = found?.host ?? wanted ?? $("ssh-host").value;
   $("ssh-email").value = found?.email || $("ssh-email").value;
   $("ssh-loader").checked = Boolean(wanted) || (found?.loader ?? "none") !== "none";
-  $("install-go").textContent = again ? "Переустановить" : "Установить";
+  $("install-go").textContent = again ? tr("Переустановить") : tr("Установить");
   drawPlan();
   installPart("install-setup");
 }
 function drawPlan() {
   const loader = $("ssh-loader").checked;
   const plan = again
-    ? "Программа пересоздаст контейнеры на сервере, связь через него прервётся на минуту. Если домен прежний, коды у друзей продолжат работать. Скачанное останется."
-    : `Программа поставит Docker, если его нет, откроет порты ${loader ? "443, 7842 и 26910 и запустит два контейнера: для связи и для загрузки торрентов" : "443 и 7842 и запустит один контейнер"}. Остальное на сервере не изменится.`;
+    ? tr("Программа пересоздаст контейнеры на сервере, связь через него прервётся на минуту. Если домен прежний, коды у друзей продолжат работать. Скачанное останется.")
+    : loader
+      ? tr("Программа поставит Docker, если его нет, откроет порты 443, 7842 и 26910 и запустит два контейнера: для связи и для загрузки торрентов. Остальное на сервере не изменится.")
+      : tr("Программа поставит Docker, если его нет, откроет порты 443 и 7842 и запустит один контейнер. Остальное на сервере не изменится.");
   const taken = loader && found?.loader === "other"
-    ? " Загрузкой торрентов сейчас управляет другая копия TorrentSpeedy, она и её друзья потеряют к ней доступ." : "";
+    ? ` ${tr("Загрузкой торрентов сейчас управляет другая копия TorrentSpeedy, она и её друзья потеряют к ней доступ.")}` : "";
   $("install-plan").textContent = plan + taken;
 }
 $("ssh-loader").onchange = drawPlan;
@@ -591,7 +633,7 @@ function progress() {
   return channel;
 }
 
-$("install-setup").onsubmit = (e) => work(submitter(e), "install-setup", "Подключаюсь к серверу…", true, async () => {
+$("install-setup").onsubmit = (e) => work(submitter(e), "install-setup", tr("Подключаюсь к серверу…"), true, async () => {
   const what = { host: $("ssh-host").value, email: $("ssh-email").value, loader: $("ssh-loader").checked, again };
   await installed(await invoke("install_server", { ...sshAccess(), what, progress: progress() }));
 });
@@ -621,8 +663,8 @@ async function askTorrents(now) {
   if (screen === "loader") drawLoader();
 }
 
-const shortHash = (h) => `Раздача ${h.slice(0, 8)}`;
-const ready = (t) => t.progress === null ? "" : t.progress === 1 ? "Скачано" : `Скачано ${Math.floor(t.progress * 100)}%`;
+const shortHash = (h) => tr("Раздача {hash}", { hash: h.slice(0, 8) });
+const ready = (t) => t.progress === null ? "" : t.progress === 1 ? tr("Скачано") : tr("Скачано {n}%", { n: Math.floor(t.progress * 100) });
 
 $("choice-open").onclick = () => {
   torrents = null;
@@ -653,9 +695,9 @@ function drawChoice() {
     };
   });
   $("choices-none").hidden = all.length > 0;
-  $("choices-none").textContent = !running ? "Список появится, когда вы включите программу."
+  $("choices-none").textContent = !running ? tr("Список появится, когда вы включите программу.")
     : client.error ? capital(client.error)
-    : torrents ? "Активных раздач нет. Закрытые трекеры сюда не попадают." : "Проверяю торрент-клиент…";
+    : torrents ? tr("Активных раздач нет. Закрытые трекеры сюда не попадают.") : tr("Проверяю торрент-клиент…");
 }
 
 const choose = (box, command, args) =>
@@ -677,14 +719,14 @@ function openLoader(id) {
 $("loader-back").onclick = () => (show("home"), drawHome());
 
 function jobText(j, own) {
-  const names = (own ? j.by : []).map((id) => view.friends.find((f) => f.id === id)?.name ?? "вы");
-  const who = names.length ? `Для кого: ${names.join(", ")}` : "";
+  const names = (own ? j.by : []).map((id) => view.friends.find((f) => f.id === id)?.name ?? tr("вы"));
+  const who = names.length ? tr("Для кого: {names}", { names: names.join(", ") }) : "";
   const percent = j.size ? Math.floor((j.done / j.size) * 100) : 0;
   const state = j.error ? capital(j.error)
-    : j.state === "ready" ? `Скачано, ${size(j.size)}`
-    : j.state === "meta" ? "Ищу описание раздачи"
-    : j.state === "checking" ? "Проверяю файлы"
-    : `${percent}% из ${size(j.size)}${j.down > 1000 ? `, ${size(j.down)}/с` : ""}`;
+    : j.state === "ready" ? tr("Скачано, {size}", { size: size(j.size) })
+    : j.state === "meta" ? tr("Ищу описание раздачи")
+    : j.state === "checking" ? tr("Проверяю файлы")
+    : tr("{n}% из {size}", { n: percent, size: size(j.size) }) + (j.down > 1000 ? `, ${perSecond(j.down)}` : "");
   return [state, who].filter(Boolean).join("\n");
 }
 
@@ -697,18 +739,18 @@ function drawLoader() {
   const own = l.from === null;
   const { report } = l;
   $("loader-note").textContent = report
-    ? `Сервер ${l.host} сам качает раздачу и передаёт её только тем, у кого есть доступ. Готовое хранит три дня. Свободно ${size(report.free)}.`
+    ? tr("Сервер {host} сам качает раздачу и передаёт её только тем, у кого есть доступ. Готовое хранит три дня. Свободно {size}.", { host: l.host, size: size(report.free) })
     : `${l.host}: ${loaderText(l)[1].toLowerCase()}`;
   const jobs = report?.jobs ?? [];
   fill($("jobs"), "action-row", jobs, (j) => j.hash, (row, j) => {
     row.querySelector("b").textContent = j.name || shortHash(j.hash);
     row.querySelector("small").textContent = jobText(j, own);
     const button = row.querySelector("button");
-    button.textContent ||= "Убрать";
+    button.textContent ||= tr("Убрать");
     button.onclick = () => {
-      if (button.textContent === "Убрать") {
-        button.textContent = "Точно убрать?";
-        setTimeout(() => (button.textContent = "Убрать"), 4000);
+      if (button.textContent === tr("Убрать")) {
+        button.textContent = tr("Точно убрать?");
+        setTimeout(() => (button.textContent = tr("Убрать")), 4000);
         return;
       }
       act(button, "unload", { hash: j.hash });
@@ -721,14 +763,14 @@ function drawLoader() {
   const mine = unfinished.filter((t) => !jobs.some((j) => j.hash === t.hash && !j.error));
   fill($("torrents"), "action-row", report ? mine : [], (t) => t.hash, (row, t) => {
     row.querySelector("b").textContent = t.name || shortHash(t.hash);
-    row.querySelector("small").textContent = t.progress === null ? "" : `У вас ${Math.floor(t.progress * 100)}%`;
+    row.querySelector("small").textContent = t.progress === null ? "" : tr("У вас {n}%", { n: Math.floor(t.progress * 100) });
     const button = row.querySelector("button");
-    button.textContent = "Качать";
+    button.textContent = tr("Качать");
     button.onclick = () => act(button, "load_through", { hash: t.hash });
   });
   $("torrents-none").hidden = report && mine.length > 0;
-  $("torrents-none").textContent = !report ? "Появятся, когда сервер будет на связи."
-    : torrents ? "Качать нечего. Раздачи с закрытых трекеров сюда не попадают." : "Проверяю торрент-клиент…";
+  $("torrents-none").textContent = !report ? tr("Появятся, когда сервер будет на связи.")
+    : torrents ? tr("Качать нечего. Раздачи с закрытых трекеров сюда не попадают.") : tr("Проверяю торрент-клиент…");
 
   $("access").hidden = !own;
   if (!own) return;
@@ -738,14 +780,14 @@ function drawLoader() {
     const on = l.allowed.includes(f.id);
     if (!box.disabled) box.checked = on;
     row.querySelector("b").textContent = f.name;
-    row.querySelector("small").textContent = !on ? "Не может качать"
-      : active ? `Может качать, на сервере ${count(active, "раздача", "раздачи", "раздач")}` : "Может качать";
+    row.querySelector("small").textContent = !on ? tr("Не может качать")
+      : active ? count(active, "Может качать, на сервере {n} раздача|Может качать, на сервере {n} раздачи|Может качать, на сервере {n} раздач") : tr("Может качать");
     box.onchange = () => act(box, "set_access", { friend: f.id, on: box.checked });
   });
   $("people-none").hidden = view.friends.length > 0;
   $("access-note").textContent = l.applied
-    ? "Новым друзьям доступ закрыт, пока вы его не откроете. Если закрыть, сервер сразу отключит друга и удалит то, что заказал только он."
-    : "Изменения вступят в силу, когда сервер будет на связи.";
+    ? tr("Новым друзьям доступ закрыт, пока вы его не откроете. Если закрыть, сервер сразу отключит друга и удалит то, что заказал только он.")
+    : tr("Изменения вступят в силу, когда сервер будет на связи.");
 }
 
 const act = (control, command, args) =>
@@ -755,10 +797,11 @@ const act = (control, command, args) =>
 
 $("open-settings").onclick = (e) => run(e.currentTarget, null, async () => {
   $("settings-name").value = view.name;
+  $("settings-lang").value = language.code;
   $("settings-error").textContent = "";
   $("settings-auto").checked = await invoke("autostart", { on: null });
   $("settings-update").checked = await invoke("auto_update", { on: null });
-  $("settings-version").textContent = `Версия ${view.update.current}`;
+  $("settings-version").textContent = tr("Версия {version}", { version: view.update.current });
   $("settings").showModal();
 });
 $("settings-form").onsubmit = (e) => run(submitter(e), "settings-error", async () => {
@@ -766,13 +809,15 @@ $("settings-form").onsubmit = (e) => run(submitter(e), "settings-error", async (
   const on = $("settings-auto").checked;
   if (on !== (await invoke("autostart", { on: null }))) await invoke("autostart", { on });
   await invoke("auto_update", { on: $("settings-update").checked });
+  const lang = $("settings-lang").value;
+  if (lang !== language.code) return changeLanguage(lang);
   $("settings").close();
   await refresh();
 });
 $("settings-check").onclick = (e) => run(e.currentTarget, "settings-error", async () => {
   const found = await invoke("check_update");
   if (!found) {
-    $("settings-version").textContent = `Версия ${view.update.current}, последняя`;
+    $("settings-version").textContent = tr("Версия {version}, последняя", { version: view.update.current });
     return;
   }
   $("settings").close();
@@ -780,11 +825,12 @@ $("settings-check").onclick = (e) => run(e.currentTarget, "settings-error", asyn
   await refresh();
 });
 $("settings-report").onclick = (e) => run(e.currentTarget, "settings-error", async () => {
-  await copy(await invoke("report"), "Отчёт скопирован, его можно вставить в сообщение");
+  await copy(await invoke("report"), tr("Отчёт скопирован, его можно вставить в сообщение"));
   $("settings").close();
 });
 
-(async function loop() {
+async function loop() {
   await refresh();
   setTimeout(loop, 1000);
-})();
+}
+invoke("language", { new: null }).then((l) => (language = l)).catch(toast).then(translatePage).then(loop);

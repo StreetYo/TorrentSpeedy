@@ -18,6 +18,7 @@ use crate::{
     net::{INVITE_ALPN, Node, PEER_ALPN, RelayState},
     say,
     state::{seal, unseal},
+    t,
 };
 
 const CODE_PREFIX: &str = "TSR1-";
@@ -42,14 +43,15 @@ impl Relay {
     pub fn create(host: &str) -> Result<Self> {
         let host = host.trim();
         let mut token = [0u8; 20];
-        getrandom::fill(&mut token).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
+        getrandom::fill(&mut token)
+            .map_err(|e| anyhow::anyhow!(t!("нет случайных чисел: {e}", e)))?;
         let url = relay_url(&format!("https://{host}/"))?;
         ensure!(
             url.port().is_none()
                 && url.domain().is_some_and(|d| d.contains('.'))
                 // Имя попадает в скрипт для сервера, поэтому лишние символы недопустимы.
                 && host.bytes().all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)),
-            "нужно имя вида myrelay.duckdns.org, без порта: сертификат выдаётся через порт 443"
+            t!("нужно имя вида myrelay.duckdns.org, без порта: сертификат выдаётся через порт 443")
         );
         Ok(Self {
             url,
@@ -73,14 +75,14 @@ impl Relay {
     }
 
     pub fn from_bytes(b: &[u8]) -> Result<Self> {
-        let (len, rest) = b.split_first().context("код пустой")?;
+        let (len, rest) = b.split_first().context(t!("код пустой"))?;
         let (token, url) = rest
             .split_at_checked(*len as usize)
-            .context("код повреждён")?;
+            .context(t!("код повреждён"))?;
         let token = String::from_utf8(token.to_vec())?;
         ensure!(
             !token.is_empty() && token.bytes().all(|c| c.is_ascii_graphic()),
-            "в коде неверный токен"
+            t!("в коде неверный токен")
         );
         Ok(Self {
             url: relay_url(std::str::from_utf8(url)?)?,
@@ -106,9 +108,9 @@ impl Relay {
                 && email
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"@.+-_".contains(&c)),
-            "неверный адрес почты"
+            t!("неверный адрес почты")
         );
-        let host = self.url.domain().context("нужно имя домена")?;
+        let host = self.url.domain().context(t!("нужно имя домена"))?;
         Ok(include_str!("relay-setup.sh")
             .replace('\r', "")
             .replace("{{HOST}}", host)
@@ -121,11 +123,11 @@ impl Relay {
 
 /// Только https. Исключение для http есть на этом компьютере, чтобы проверять без сертификата.
 fn relay_url(s: &str) -> Result<RelayUrl> {
-    let url = Url::parse(s).ok().context("неверный адрес relay")?;
+    let url = Url::parse(s).ok().context(t!("неверный адрес relay"))?;
     let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost"));
     ensure!(
         url.scheme() == "https" || (url.scheme() == "http" && local),
-        "адрес relay должен начинаться с https://"
+        t!("адрес relay должен начинаться с https://")
     );
     ensure!(
         url.username().is_empty()
@@ -133,7 +135,7 @@ fn relay_url(s: &str) -> Result<RelayUrl> {
             && url.query().is_none()
             && url.fragment().is_none()
             && url.path() == "/",
-        "в адресе relay должно быть только имя сервера"
+        t!("в адресе relay должно быть только имя сервера")
     );
     Ok(url.into())
 }
@@ -159,7 +161,7 @@ pub async fn bind_endpoint(key: SecretKey, relays: &[Relay], opts: NetOptions) -
     } else if let Some(ip) = opts.bind {
         b = b.clear_ip_transports().bind_addr(SocketAddr::new(ip, 0))?;
     }
-    b.bind().await.context("не открыть сетевой порт")
+    b.bind().await.context(t!("не открыть сетевой порт"))
 }
 
 /// Следит за своими relay. Пока они недоступны, работают публичные.
@@ -184,7 +186,10 @@ pub async fn guard(node: &Node, relays: &[Relay]) {
             if s.auth_denied_reason().is_some() && !denied {
                 denied = true;
                 node.set_relay_state(RelayState::Denied);
-                say!("{}: токен не подходит, попросите новый код", s.url());
+                say!(t!(
+                    "{url}: токен не подходит, попросите новый код",
+                    url = s.url()
+                ));
             }
         }
         if !on_public {
@@ -195,7 +200,7 @@ pub async fn guard(node: &Node, relays: &[Relay]) {
                     node.leave_other_relays(relays);
                 }
             } else if since.elapsed() > PATIENCE {
-                say!("Свой relay не отвечает, временно работают публичные.");
+                say!(t!("Свой relay не отвечает, временно работают публичные."));
                 if !denied {
                     node.set_relay_state(RelayState::Fallback);
                 }
@@ -207,7 +212,7 @@ pub async fn guard(node: &Node, relays: &[Relay]) {
         } else if !denied && since.elapsed() > RETRY_OWN {
             since = Instant::now();
             if any_alive(endpoint, relays).await {
-                say!("Свой relay снова отвечает, возвращаюсь на него.");
+                say!(t!("Свой relay снова отвечает, возвращаюсь на него."));
                 for url in public.urls::<Vec<_>>() {
                     endpoint.remove_relay(&url).await;
                 }
@@ -255,16 +260,16 @@ pub async fn check(relay: &Relay) -> Result<()> {
             break Ok(());
         }
         if status.iter().any(|s| s.auth_denied_reason().is_some()) {
-            break Err(anyhow::anyhow!("сервер отвечает, но токен не подходит"));
+            break Err(anyhow::anyhow!(t!("сервер отвечает, но токен не подходит")));
         }
         if start.elapsed() > PATIENCE {
             let why = status
                 .iter()
                 .find_map(|s| s.last_error().map(|e| format!("{e:#}")));
-            break Err(anyhow::anyhow!(
-                "нет связи: {}",
-                why.unwrap_or("сервер не отвечает".into())
-            ));
+            break Err(anyhow::anyhow!(t!(
+                "нет связи: {why}",
+                why = why.unwrap_or(t!("сервер не отвечает").to_string())
+            )));
         }
         sleep(Duration::from_millis(100)).await;
     };

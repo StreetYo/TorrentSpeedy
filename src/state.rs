@@ -13,7 +13,7 @@ use data_encoding::BASE32_NOPAD;
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 
-use crate::{loader::Member, relay::Relay};
+use crate::{i18n::Text, loader::Member, relay::Relay, t};
 
 pub const INVITE_SECRET_LEN: usize = 16;
 pub type InviteSecret = [u8; INVITE_SECRET_LEN];
@@ -24,7 +24,8 @@ const MAX_INVITE_RELAYS: usize = 4;
 const MAX_NAME_CHARS: usize = 32;
 /// Сколько серверов может открыть нам один друг.
 const MAX_OFFERS: usize = 4;
-pub const DEFAULT_NAME: &str = "Друг";
+/// Имя, пока друг не назвал своё.
+pub const DEFAULT_NAME: Text = t!("Друг");
 
 /// Код для пересылки: приставка, base32 и контрольная сумма.
 pub fn seal(prefix: &str, data: &[u8]) -> String {
@@ -38,7 +39,7 @@ pub fn unseal(prefix: &str, text: &str) -> Result<Vec<u8>> {
     let text = text.to_ascii_uppercase();
     let (_, rest) = text
         .split_once(prefix)
-        .with_context(|| format!("код должен начинаться с {prefix}"))?;
+        .with_context(|| t!("код должен начинаться с {prefix}", prefix))?;
     let body: String = rest
         .chars()
         .take_while(|c| matches!(c, 'A'..='Z' | '2'..='7'))
@@ -46,13 +47,13 @@ pub fn unseal(prefix: &str, text: &str) -> Result<Vec<u8>> {
     let mut b = BASE32_NOPAD
         .decode(body.as_bytes())
         .ok()
-        .context("код скопирован не полностью")?;
+        .context(t!("код скопирован не полностью"))?;
     let (data, sum) = b
         .split_last_chunk::<4>()
-        .context("код скопирован не полностью")?;
+        .context(t!("код скопирован не полностью"))?;
     ensure!(
         blake3::hash(data).as_bytes()[..4] == *sum,
-        "код скопирован не полностью или с ошибкой"
+        t!("код скопирован не полностью или с ошибкой")
     );
     b.truncate(b.len() - 4);
     Ok(b)
@@ -123,6 +124,9 @@ pub struct State {
     invites: Vec<Invite>,
     #[serde(default)]
     pub relays: Vec<Relay>,
+    /// Код языка. Пусто у тех, кто ставил программу, пока она была только на русском.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     /// Не ставить новые версии без спроса.
     #[serde(default)]
     pub manual_update: bool,
@@ -173,7 +177,7 @@ impl State {
     ) -> Result<()> {
         let slot = (2..=254)
             .find(|s| self.friends.iter().all(|f| f.slot != *s))
-            .context("слишком много друзей")?;
+            .context(t!("слишком много друзей"))?;
         let name = self.unique_name(id, name);
         self.friends.push(Friend {
             id,
@@ -212,8 +216,8 @@ impl State {
 
     pub fn set_access(&mut self, loader: EndpointId, friend: EndpointId, on: bool) -> Result<()> {
         let person = self.friend(friend).is_some_and(|f| f.loader.is_none());
-        ensure!(person, "такого друга нет");
-        let own = self.own_loader(loader).context("это не ваш сервер")?;
+        ensure!(person, t!("такого друга нет"));
+        let own = self.own_loader(loader).context(t!("это не ваш сервер"))?;
         if on {
             own.allowed.insert(friend);
         } else {
@@ -323,13 +327,13 @@ impl State {
 
     /// Принимает приглашение: запоминает друга и его relay. `true`: появился новый relay.
     pub fn join(&mut self, code: InviteCode, me: EndpointId, name: &str, now: u64) -> Result<bool> {
-        ensure!(code.id != me, "это ваше собственное приглашение");
+        ensure!(code.id != me, t!("это ваше собственное приглашение"));
         ensure!(
             code.expires > now,
-            "приглашение просрочено, попросите новое"
+            t!("приглашение просрочено, попросите новое")
         );
         let known = self.friend(code.id).is_some_and(|f| f.pending.is_none());
-        ensure!(!known, "этот друг уже добавлен");
+        ensure!(!known, t!("этот друг уже добавлен"));
         self.add_friend(code.id, name, Some(code.secret))?;
         let mut added = false;
         for relay in code.relays {
@@ -357,7 +361,8 @@ impl State {
 
     pub fn create_invite(&mut self, me: EndpointId, ttl_secs: u64, now: u64) -> Result<String> {
         let mut secret = InviteSecret::default();
-        getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
+        getrandom::fill(&mut secret)
+            .map_err(|e| anyhow::anyhow!(t!("нет случайных чисел: {e}", e)))?;
         let expires = now + ttl_secs;
         self.invites.retain(|i| i.expires > now);
         self.invites.push(Invite {
@@ -406,7 +411,7 @@ pub fn clean_name(name: &str) -> String {
         .collect();
     let s = s.trim();
     if s.is_empty() {
-        DEFAULT_NAME.into()
+        DEFAULT_NAME.to_string()
     } else {
         s.into()
     }
@@ -447,20 +452,20 @@ impl InviteCode {
         let b = unseal(INVITE_PREFIX, code)?;
         let (head, mut rest) = b
             .split_at_checked(INVITE_HEAD)
-            .context("код скопирован не полностью")?;
+            .context(t!("код скопирован не полностью"))?;
         let mut relays = vec![];
         while let Some((len, tail)) = rest.split_first_chunk::<2>() {
             let (relay, tail) = tail
                 .split_at_checked(u16::from_le_bytes(*len) as usize)
-                .context("код повреждён")?;
+                .context(t!("код повреждён"))?;
             relays.push(Relay::from_bytes(relay)?);
             rest = tail;
         }
-        ensure!(relays.len() <= MAX_INVITE_RELAYS, "код повреждён");
+        ensure!(relays.len() <= MAX_INVITE_RELAYS, t!("код повреждён"));
         Ok(Self {
             id: EndpointId::from_bytes(head[..32].try_into()?)
                 .ok()
-                .context("неверный ключ в коде")?,
+                .context(t!("неверный ключ в коде"))?,
             secret: head[32..32 + INVITE_SECRET_LEN].try_into()?,
             expires: u64::from_le_bytes(head[32 + INVITE_SECRET_LEN..].try_into()?),
             relays,
@@ -476,7 +481,8 @@ pub struct Store {
 
 impl Store {
     pub fn open(dir: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&dir).with_context(|| format!("не создать папку {}", dir.display()))?;
+        fs::create_dir_all(&dir)
+            .with_context(|| t!("не создать папку {path}", path = dir.display()))?;
         Ok(Self { dir })
     }
 
@@ -498,7 +504,7 @@ impl Store {
     pub fn lock_run(&self) -> Result<File> {
         let f = self.open_lock("run.lock")?;
         if f.try_lock().is_err() {
-            bail!("программа уже запущена с этой папкой данных");
+            bail!(t!("программа уже запущена с этой папкой данных"));
         }
         Ok(f)
     }
@@ -510,7 +516,7 @@ impl Store {
             let bytes: [u8; 32] = fs::read(&path)?
                 .try_into()
                 .ok()
-                .with_context(|| format!("файл ключа {} повреждён", path.display()))?;
+                .with_context(|| t!("файл ключа {path} повреждён", path = path.display()))?;
             return Ok(SecretKey::from_bytes(&bytes));
         }
         let key = SecretKey::generate();
@@ -535,7 +541,7 @@ impl Store {
         let path = self.dir.join("state.json");
         match fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b)
-                .with_context(|| format!("файл {} повреждён", path.display())),
+                .with_context(|| t!("файл {path} повреждён", path = path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
             Err(e) => Err(e.into()),
         }
@@ -693,7 +699,7 @@ mod tests {
     #[test]
     fn names_are_cleaned_and_unique() {
         assert_eq!(clean_name("\x1b[31mAlex\n"), "31mAlex");
-        assert_eq!(clean_name("\x07"), DEFAULT_NAME);
+        assert_eq!(clean_name("\x07"), DEFAULT_NAME.0);
         let mut s = State::default();
         for _ in 0..2 {
             s.add_friend(SecretKey::generate().public(), "Alex", None)

@@ -10,7 +10,10 @@
 <body>
 
 <main id="setup" hidden>
-  <h1>Настройка</h1>
+  <div class="line-between">
+    <h1>Настройка</h1>
+    <select id="setup-lang" aria-label="Язык / Language"></select>
+  </div>
   <form id="setup-form">
     <label class="field">
       <span>Ваше имя</span>
@@ -309,6 +312,7 @@
   <form id="settings-form">
     <h2>Настройки</h2>
     <label class="field"><span>Ваше имя</span><input id="settings-name" maxlength="32" autocomplete="off" required></label>
+    <label class="field"><span>Язык / Language</span><select id="settings-lang"></select></label>
     <label class="check"><input type="checkbox" id="settings-auto"><span>Запускать вместе с Windows</span></label>
     <label class="check"><input type="checkbox" id="settings-update"><span>Обновлять программу автоматически</span></label>
     <div class="line-between"><span id="settings-version"></span><button type="button" class="plain" id="settings-check">Проверить обновления</button></div>

@@ -18,13 +18,14 @@ use crate::{
         LocalTorrent, NotRunning, Qbittorrent, TorrentClient, WrongPassword, parse_hash,
         save_password,
     },
-    deploy,
+    deploy, i18n,
     loader::{Ask, Report},
     net::{FriendStatus, Node, RelayState},
     relay::{self, NetOptions, Relay},
     say,
     setup::{QbHome, utorrent_dir, utorrent_exe},
     state::{ClientConfig, DEFAULT_NAME, Friend, InviteCode, State, Store, clean_name, now},
+    t,
 };
 
 /// Настройки загрузчика, которые программа владельца передаёт на сервер.
@@ -216,7 +217,9 @@ impl Engine {
         }
         let lock = self.store.lock_run()?;
         let state = self.store.load()?;
-        let config = state.client.context("сначала выберите торрент-клиент")?;
+        let config = state
+            .client
+            .context(t!("сначала выберите торрент-клиент"))?;
         let client = TorrentClient::new(&config)?;
         let endpoint = relay::bind_endpoint(self.key.clone(), &state.relays, self.opts).await?;
         let node = Node::new(endpoint, self.store.clone(), client);
@@ -226,7 +229,7 @@ impl Engine {
                 tokio::join!(node.clone().run(), relay::guard(&node, &state.relays));
             }
         });
-        say!("Ускорение включено.");
+        say!(t!("Ускорение включено."));
         *self.running.lock().unwrap() = Some(Running {
             node,
             task,
@@ -247,7 +250,7 @@ impl Engine {
             r.task.abort();
             let _ = r.task.await;
             r.node.shutdown().await;
-            say!("Ускорение выключено.");
+            say!(t!("Ускорение выключено."));
         }
     }
 
@@ -297,7 +300,12 @@ impl Engine {
             if again {
                 s.remove_friend(&code.id.to_string());
             }
-            s.join(code, self.id(), name.unwrap_or(DEFAULT_NAME), now())
+            s.join(
+                code,
+                self.id(),
+                name.unwrap_or(&DEFAULT_NAME.to_string()),
+                now(),
+            )
         })?;
         if new_relay || again {
             self.restart().await?;
@@ -309,7 +317,7 @@ impl Engine {
     pub async fn enter_code(&self, text: &str) -> Result<Option<String>> {
         ensure!(
             relay::is_code(text) || InviteCode::is_code(text),
-            "это не код от друга, он начинается с TS2- или TSR1-"
+            t!("это не код от друга, он начинается с TS2- или TSR1-")
         );
         if relay::is_code(text) {
             return self.add_server(text).await.map(Some);
@@ -339,7 +347,7 @@ impl Engine {
     fn server(&self, host: &str) -> Result<Relay> {
         let relays = self.store.load()?.relays;
         let found = relays.into_iter().find(|r| r.host() == host);
-        found.context("такого сервера нет")
+        found.context(t!("такого сервера нет"))
     }
 
     pub fn is_installing_server(&self) -> bool {
@@ -362,7 +370,11 @@ impl Engine {
         if let (Some(node), Some(loader)) = (self.node(), loader)
             && let Err(e) = node.tell_loader(loader.id, &Ask::Members(vec![])).await
         {
-            say!("{host}: не закрыть доступ друзей к загрузке: {e:#}");
+            say!(t!(
+                "{host}: не закрыть доступ друзей к загрузке: {e}",
+                host,
+                e = format!("{e:#}")
+            ));
         }
         self.store.update(|s| {
             s.relays.retain(|r| r.host() != host);
@@ -394,22 +406,22 @@ impl Engine {
         server: &deploy::Server,
         fingerprint: &str,
         take_loader: bool,
-        progress: impl Fn(&str),
+        progress: impl Fn(String),
     ) -> Result<String> {
         let _busy = self.installing_server.lock().await;
-        progress("Читаю настройки сервера...");
+        progress(t!("Читаю настройки сервера...").to_string());
         let found = deploy::look(server, fingerprint).await?;
-        let found = found.context("на этом сервере TorrentSpeedy не установлен")?;
+        let found = found.context(t!("на этом сервере TorrentSpeedy не установлен"))?;
         let state = FoundLoader::of(&found, self.id());
         let deploy::Installed { relay, loader, .. } = found;
-        progress("Проверяю связь с этого компьютера...");
-        relay::check(&relay).await.context(
+        progress(t!("Проверяю связь с этого компьютера...").to_string());
+        relay::check(&relay).await.context(t!(
             "на сервере всё установлено, но отсюда он недоступен. Проверьте, что в панели хостера \
-             открыты порты 443/tcp и 7842/udp, или переустановите",
-        )?;
+             открыты порты 443/tcp и 7842/udp, или переустановите"
+        ))?;
         let mine = state == FoundLoader::Mine || (state == FoundLoader::Other && take_loader);
         if mine && state == FoundLoader::Other {
-            progress("Переключаю загрузку торрентов на эту программу...");
+            progress(t!("Переключаю загрузку торрентов на эту программу...").to_string());
             let setup = LoaderSetup {
                 owner: self.id(),
                 relay: relay.clone(),
@@ -417,7 +429,7 @@ impl Engine {
             deploy::adopt_loader(server, fingerprint, &setup).await?;
         }
         let loader = loader.and_then(|l| l.id).filter(|_| mine);
-        say!("{}: подключён готовый сервер.", relay.host());
+        say!(t!("{host}: подключён готовый сервер.", host = relay.host()));
         self.keep_server(relay, loader).await
     }
 
@@ -436,7 +448,7 @@ impl Engine {
         server: &deploy::Server,
         fingerprint: &str,
         what: &InstallRequest,
-        progress: impl Fn(&str),
+        progress: impl Fn(String),
     ) -> Result<String> {
         let _busy = self.installing_server.lock().await;
         let host = what.host.trim();
@@ -450,12 +462,12 @@ impl Engine {
             again: what.again,
         };
         let (relay, loader) = deploy::install(server, fingerprint, job, &progress).await?;
-        progress("Проверяю связь с этого компьютера...");
-        relay::check(&relay).await.context(
+        progress(t!("Проверяю связь с этого компьютера...").to_string());
+        relay::check(&relay).await.context(t!(
             "сервер установлен, но отсюда недоступен. Проверьте, что в панели хостера \
-             открыты порты 443/tcp и 7842/udp, и попробуйте ещё раз",
-        )?;
-        say!("{}: сервер установлен.", relay.host());
+             открыты порты 443/tcp и 7842/udp, и попробуйте ещё раз"
+        ))?;
+        say!(t!("{host}: сервер установлен.", host = relay.host()));
         self.keep_server(relay, loader).await
     }
 
@@ -513,7 +525,7 @@ impl Engine {
     }
 
     fn working_node(&self) -> Result<Arc<Node>> {
-        self.node().context("сначала включите программу")
+        self.node().context(t!("сначала включите программу"))
     }
 
     pub async fn load_through(&self, loader: &str, hash: &str) -> Result<()> {
@@ -549,7 +561,7 @@ impl Engine {
 
     pub fn remove_friend(&self, who: &str) -> Result<String> {
         let removed = self.store.update(|s| Ok(s.remove_friend(who)))?;
-        Ok(removed.context("такого друга нет")?.name)
+        Ok(removed.context(t!("такого друга нет"))?.name)
     }
 
     pub fn rename_friend(&self, id: &str, name: &str) -> Result<()> {
@@ -588,7 +600,7 @@ impl Engine {
     }
 
     pub async fn use_utorrent(&self) -> Result<()> {
-        let dir = utorrent_dir().context("µTorrent на этом компьютере не найден")?;
+        let dir = utorrent_dir().context(t!("µTorrent на этом компьютере не найден"))?;
         self.set_client(ClientConfig::Utorrent { dir }).await
     }
 
@@ -599,9 +611,9 @@ impl Engine {
         password: Option<String>,
         reset: bool,
     ) -> Result<QbStep> {
-        let home = QbHome::find().context(
-            "qBittorrent не найден. Если он только что установлен, запустите его один раз",
-        )?;
+        let home = QbHome::find().context(t!(
+            "qBittorrent не найден. Если он только что установлен, запустите его один раз"
+        ))?;
         let ui = home.web_ui()?;
         if reset || !ui.enabled || ui.https {
             if home.running() {
@@ -614,7 +626,9 @@ impl Engine {
                 unreachable!("enable_web_ui настраивает только qBittorrent");
             };
             save_password(url, &password)?;
-            say!("qBittorrent: Web API включён только для этого компьютера.");
+            say!(t!(
+                "qBittorrent: Web API включён только для этого компьютера."
+            ));
             self.launch(&home)?;
             return Ok(QbStep::Starting);
         }
@@ -650,23 +664,26 @@ impl Engine {
     /// Запускает закрытый торрент-клиент.
     pub fn launch_client(&self) -> Result<()> {
         let client = self.store.load()?.client;
-        match client.context("сначала выберите торрент-клиент")? {
+        match client.context(t!("сначала выберите торрент-клиент"))? {
             ClientConfig::Qbittorrent { .. } => {
-                let home = QbHome::find().context("qBittorrent не найден на этом компьютере")?;
+                let home =
+                    QbHome::find().context(t!("qBittorrent не найден на этом компьютере"))?;
                 ensure!(
                     !home.running(),
-                    "qBittorrent уже открыт, но не отвечает программе. Если он только что \
+                    t!(
+                        "qBittorrent уже открыт, но не отвечает программе. Если он только что \
                      запустился, подождите. Иначе нажмите «Сменить» и выберите его ещё раз"
+                    )
                 );
                 self.launch(&home)
             }
             ClientConfig::Utorrent { dir } => {
                 let exe =
-                    utorrent_exe(&dir).context("не найден файл µTorrent, откройте его сами")?;
+                    utorrent_exe(&dir).context(t!("не найден файл µTorrent, откройте его сами"))?;
                 let started = std::process::Command::new(exe).spawn();
-                started.map(|_| ()).context("не запустить µTorrent")
+                started.map(|_| ()).context(t!("не запустить µTorrent"))
             }
-            _ => bail!("эту программу нужно открыть самому"),
+            _ => bail!(t!("эту программу нужно открыть самому")),
         }
     }
 
@@ -689,6 +706,26 @@ impl Engine {
         let Some(node) = self.node() else { return 0 };
         let status = friends.iter().map(|f| node.friend_status(f.id));
         status.map(|s| s.down + s.up).sum()
+    }
+
+    /// Включает язык из настроек. Раньше программа была только на русском, и тем, кто её уже
+    /// настроил, язык не меняем. При первом запуске берём язык Windows.
+    pub fn start_language(&self) -> Result<()> {
+        let state = self.store.load()?;
+        let known = state.lang.as_deref().is_some_and(i18n::set);
+        if !known {
+            let used = state.client.is_some() || !state.name.is_empty();
+            self.set_language(if used { "ru" } else { i18n::of_system() })?;
+        }
+        Ok(())
+    }
+
+    pub fn set_language(&self, code: &str) -> Result<()> {
+        ensure!(i18n::set(code), t!("такого языка нет"));
+        self.store.update(|s| {
+            s.lang = Some(code.into());
+            Ok(())
+        })
     }
 
     /// Возвращает, ставить ли новые версии самостоятельно. `on` меняет настройку.
@@ -787,18 +824,18 @@ impl Engine {
 }
 
 fn parse_id(id: &str) -> Result<EndpointId> {
-    id.parse().ok().context("неверный ключ")
+    id.parse().ok().context(t!("неверный ключ"))
 }
 
 /// Папка данных: `%APPDATA%\TorrentSpeedy`, для проверок её можно сменить.
 pub fn data_dir() -> Result<PathBuf> {
     if let Some(d) = std::env::var_os("TORRENTSPEEDY_DATA_DIR") {
-        ensure!(!d.is_empty(), "TORRENTSPEEDY_DATA_DIR пустая");
+        ensure!(!d.is_empty(), t!("TORRENTSPEEDY_DATA_DIR пустая"));
         return Ok(d.into());
     }
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .context("не найти папку пользователя")?;
+        .context(t!("не найти папку пользователя"))?;
     Ok(base.join("TorrentSpeedy"))
 }

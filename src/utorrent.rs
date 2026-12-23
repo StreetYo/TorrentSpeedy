@@ -12,7 +12,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use data_encoding::HEXLOWER;
 
-use crate::client::{LocalTorrent, Snapshot};
+use crate::{
+    client::{LocalTorrent, Snapshot},
+    t,
+};
 
 pub struct Utorrent {
     dir: PathBuf,
@@ -43,7 +46,7 @@ impl Utorrent {
         let modified = |p: &Path| {
             fs::metadata(p)
                 .and_then(|m| m.modified())
-                .with_context(|| format!("нет файла {}", p.display()))
+                .with_context(|| t!("нет файла {path}", path = p.display()))
         };
         let stamp = (modified(&settings)?, modified(&resume)?);
         let mut cache = self.cache.lock().unwrap();
@@ -72,13 +75,13 @@ impl Utorrent {
         public: &mut HashMap<String, bool>,
     ) -> Result<(Snapshot, Vec<(LocalTorrent, PathBuf)>)> {
         let data = fs::read(settings)?;
-        let settings = parse(&data).context("не прочитать settings.dat")?;
+        let settings = parse(&data).context(t!("не прочитать settings.dat"))?;
         let port = settings
             .get("bind_port")
             .and_then(Value::int)
             .and_then(|p| u16::try_from(p).ok())
             .filter(|p| *p != 0)
-            .context("в µTorrent не найден порт входящих соединений")?;
+            .context(t!("в µTorrent не найден порт входящих соединений"))?;
         let ip = settings
             .get("net.bind_ip")
             .and_then(Value::text)
@@ -87,9 +90,9 @@ impl Utorrent {
             .unwrap_or(Ipv4Addr::LOCALHOST);
 
         let data = fs::read(resume)?;
-        let resume = parse(&data).context("не прочитать resume.dat")?;
+        let resume = parse(&data).context(t!("не прочитать resume.dat"))?;
         let Value::Dict(items) = &resume else {
-            bail!("не прочитать resume.dat");
+            bail!(t!("не прочитать resume.dat"));
         };
         let mut snapshot = Snapshot {
             listen: Some(SocketAddrV4::new(ip, port)),
@@ -132,7 +135,7 @@ impl Utorrent {
 fn is_public(torrent: &Path) -> Result<bool> {
     let data = fs::read(torrent)?;
     let torrent = parse(&data)?;
-    let info = torrent.get("info").context("нет info")?;
+    let info = torrent.get("info").context(t!("нет info"))?;
     Ok(matches!(info.get("private"), None | Some(Value::Int(0))))
 }
 
@@ -173,8 +176,8 @@ fn parse(data: &[u8]) -> Result<Value<'_>> {
 }
 
 fn value<'a>(b: &mut &'a [u8], depth: usize) -> Result<Value<'a>> {
-    ensure!(depth < 64, "слишком большая вложенность");
-    let (first, rest) = b.split_first().context("данные оборваны")?;
+    ensure!(depth < 64, t!("слишком большая вложенность"));
+    let (first, rest) = b.split_first().context(t!("данные оборваны"))?;
     Ok(match first {
         b'i' => {
             *b = rest;
@@ -203,8 +206,8 @@ fn value<'a>(b: &mut &'a [u8], depth: usize) -> Result<Value<'a>> {
 }
 
 fn bytes<'a>(b: &mut &'a [u8]) -> Result<&'a [u8]> {
-    let len = until(b, b':')?.parse().context("неверная длина")?;
-    let (out, rest) = b.split_at_checked(len).context("данные оборваны")?;
+    let len = until(b, b':')?.parse().context(t!("неверная длина"))?;
+    let (out, rest) = b.split_at_checked(len).context(t!("данные оборваны"))?;
     *b = rest;
     Ok(out)
 }
@@ -214,7 +217,7 @@ fn until<'a>(b: &mut &'a [u8], end: u8) -> Result<&'a str> {
         .iter()
         .take(32)
         .position(|c| *c == end)
-        .context("неверное число")?;
+        .context(t!("неверное число"))?;
     let out = std::str::from_utf8(&b[..i])?;
     *b = &b[i + 1..];
     Ok(out)

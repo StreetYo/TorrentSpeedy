@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use ring::pbkdf2;
 
-use crate::state::ClientConfig;
+use crate::{state::ClientConfig, t};
 
 /// С этой версии формата (qBittorrent 5.3) настройки Web API лежат в своём разделе,
 /// а ключи на старом месте молча не действуют.
@@ -66,16 +66,17 @@ impl QbHome {
     /// Включает Web API только для этого компьютера, с новым случайным паролем.
     /// qBittorrent должен быть закрыт: при выходе он перезаписывает файл настроек.
     pub fn enable_web_ui(&self) -> Result<(ClientConfig, String)> {
-        ensure!(!self.running(), "сначала закройте qBittorrent");
+        ensure!(!self.running(), t!("сначала закройте qBittorrent"));
         let ini = self.ini();
-        let old = fs::read_to_string(&ini).context("не прочитать настройки qBittorrent")?;
+        let old = fs::read_to_string(&ini).context(t!("не прочитать настройки qBittorrent"))?;
         let mut secret = [0u8; 36];
-        getrandom::fill(&mut secret).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
+        getrandom::fill(&mut secret)
+            .map_err(|e| anyhow::anyhow!(t!("нет случайных чисел: {e}", e)))?;
         let (salt, password) = secret.split_at(16);
         let password = BASE32_NOPAD.encode(password);
         let port = (FIRST_WEB_PORT..FIRST_WEB_PORT + 100)
             .find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok())
-            .context("нет свободного порта для Web API")?;
+            .context(t!("нет свободного порта для Web API"))?;
         let user = "torrentspeedy";
         let new = set_web_ui(
             &old,
@@ -96,7 +97,7 @@ impl QbHome {
         }
         let tmp = self.config.join("qBittorrent.ini.torrentspeedy-tmp");
         fs::write(&tmp, new)?;
-        fs::rename(&tmp, &ini).context("не записать настройки qBittorrent")?;
+        fs::rename(&tmp, &ini).context(t!("не записать настройки qBittorrent"))?;
         let config = ClientConfig::Qbittorrent {
             url: format!("http://127.0.0.1:{port}/"),
             user: user.into(),
@@ -105,11 +106,12 @@ impl QbHome {
     }
 
     pub fn launch(&self) -> Result<()> {
-        let mut cmd = std::process::Command::new(qb_exe().context("не найден qbittorrent.exe")?);
+        let mut cmd =
+            std::process::Command::new(qb_exe().context(t!("не найден qbittorrent.exe"))?);
         if let Some(p) = &self.profile {
             cmd.arg(format!("--profile={}", p.display()));
         }
-        cmd.spawn().context("не запустить qBittorrent")?;
+        cmd.spawn().context(t!("не запустить qBittorrent"))?;
         Ok(())
     }
 }

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
-use torrentspeedy::{engine::Engine, say};
+use torrentspeedy::{engine::Engine, say, t};
 
 use crate::{HIDDEN, SHOW};
 
@@ -54,7 +54,9 @@ impl Updates {
 
 /// Возвращает новую версию, если она вышла.
 pub async fn check(app: &AppHandle) -> Result<Option<String>> {
-    find(app, SHOW).await.context("не проверить обновления")?;
+    find(app, SHOW)
+        .await
+        .context(t!("не проверить обновления"))?;
     Ok(app.state::<Updates>().version())
 }
 
@@ -79,11 +81,11 @@ pub async fn install(app: &AppHandle, start_with: &str) -> Result<()> {
     let _one = updates
         .installing
         .try_lock()
-        .context("обновление уже идёт")?;
+        .context(t!("обновление уже идёт"))?;
     *updates.progress.lock().unwrap() = Some(0);
     let result = download_and_install(app, start_with).await;
     *updates.progress.lock().unwrap() = None;
-    result.context("не обновить программу")
+    result.context(t!("не обновить программу"))
 }
 
 async fn download_and_install(app: &AppHandle, start_with: &str) -> Result<()> {
@@ -91,7 +93,7 @@ async fn download_and_install(app: &AppHandle, start_with: &str) -> Result<()> {
     // За это время могла выйти версия новее.
     find(app, start_with).await?;
     let update = updates.found.lock().unwrap().clone();
-    let update = update.context("новой версии уже нет")?;
+    let update = update.context(t!("новой версии уже нет"))?;
     let mut done = 0;
     let on_chunk = |size: usize, total: Option<u64>| {
         done += size as u64;
@@ -101,7 +103,10 @@ async fn download_and_install(app: &AppHandle, start_with: &str) -> Result<()> {
     };
     let installer = update.download(on_chunk, || {}).await?;
 
-    say!("Обновляю программу до версии {}.", update.version);
+    say!(t!(
+        "Обновляю программу до версии {version}.",
+        version = update.version
+    ));
     let engine = app.state::<Arc<Engine>>();
     let was_running = engine.is_running();
     engine.stop().await;
@@ -118,9 +123,9 @@ pub async fn watch(app: AppHandle) {
     tokio::time::sleep(FIRST_CHECK).await;
     loop {
         match check(&app).await {
-            Ok(Some(version)) => say!("Вышла версия {version}."),
+            Ok(Some(version)) => say!(t!("Вышла версия {version}.", version)),
             Ok(None) => {}
-            Err(e) => say!("{e:#}"),
+            Err(e) => say!(format!("{e:#}")),
         }
         let next = tokio::time::Instant::now() + CHECK_EVERY;
         while tokio::time::Instant::now() < next {
@@ -128,7 +133,7 @@ pub async fn watch(app: AppHandle) {
             tokio::time::sleep(IDLE_CHECK).await;
             let ready = app.state::<Updates>().version().is_some() && may_restart(&app, before);
             if ready && let Err(e) = install(&app, HIDDEN).await {
-                say!("{e:#}");
+                say!(format!("{e:#}"));
                 break;
             }
         }

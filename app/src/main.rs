@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{
-    AppHandle, Manager, State, WindowEvent,
+    AppHandle, Manager, State, WindowEvent, Wry,
     ipc::Channel,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -17,10 +17,11 @@ use torrentspeedy::{
     client::parse_hash,
     deploy::{self, HostKey, Server},
     engine::{Engine, Found, FoundServer, InstallRequest, QbStep, TorrentView, View, data_dir},
-    log,
+    i18n, log,
     relay::NetOptions,
     say,
     state::{ClientConfig, Store},
+    t,
 };
 use update::{UpdateView, Updates};
 
@@ -54,16 +55,16 @@ struct Status {
 #[tauri::command]
 async fn check_update(handle: AppHandle) -> Answer<Option<String>> {
     update::check(&handle).await.map_err(|e| {
-        say!("{e:#}");
-        "не проверить обновления, попробуйте позже".into()
+        say!(format!("{e:#}"));
+        t!("не проверить обновления, попробуйте позже").to_string()
     })
 }
 
 #[tauri::command]
 async fn install_update(handle: AppHandle) -> Answer<()> {
     update::install(&handle, SHOW).await.map_err(|e| {
-        say!("{e:#}");
-        "не обновить программу, попробуйте позже".into()
+        say!(format!("{e:#}"));
+        t!("не обновить программу, попробуйте позже").to_string()
     })
 }
 
@@ -76,6 +77,37 @@ fn auto_update(app: App, on: Option<bool>) -> Answer<bool> {
 #[tauri::command]
 async fn set_enabled(app: App<'_>, on: bool) -> Answer<()> {
     app.set_enabled(on).await.map_err(text)
+}
+
+#[derive(Serialize)]
+struct Language {
+    code: &'static str,
+    all: Vec<(&'static str, &'static str)>,
+    texts: &'static i18n::Texts,
+}
+
+/// Возвращает язык и переводы для окна. `new` меняет язык.
+#[tauri::command(async)]
+fn language(handle: AppHandle, app: App, new: Option<String>) -> Answer<Language> {
+    if let Some(code) = new {
+        app.set_language(&code).map_err(text)?;
+        let menu = handle.state::<TrayMenu>();
+        menu.translate().map_err(|e| e.to_string())?;
+    }
+    let (code, all, texts) = i18n::for_window();
+    Ok(Language { code, all, texts })
+}
+
+struct TrayMenu {
+    open: MenuItem<Wry>,
+    exit: MenuItem<Wry>,
+}
+
+impl TrayMenu {
+    fn translate(&self) -> tauri::Result<()> {
+        self.open.set_text(t!("Открыть").to_string())?;
+        self.exit.set_text(t!("Выйти").to_string())
+    }
 }
 
 #[tauri::command(async)]
@@ -154,8 +186,8 @@ async fn connect_server(
     take_loader: bool,
     progress: Channel<String>,
 ) -> Answer<String> {
-    let progress = |line: &str| {
-        let _ = progress.send(line.into());
+    let progress = |line| {
+        let _ = progress.send(line);
     };
     app.connect_server(&server, &fingerprint, take_loader, progress)
         .await
@@ -170,8 +202,8 @@ async fn install_server(
     what: InstallRequest,
     progress: Channel<String>,
 ) -> Answer<String> {
-    let progress = |line: &str| {
-        let _ = progress.send(line.into());
+    let progress = |line| {
+        let _ = progress.send(line);
     };
     app.install_server(&server, &fingerprint, &what, progress)
         .await
@@ -240,7 +272,7 @@ async fn use_utorrent(app: App<'_>) -> Answer<()> {
 #[tauri::command]
 async fn use_manual(app: App<'_>, port: u16, links: Vec<String>) -> Answer<()> {
     if port == 0 {
-        return Err("укажите порт от 1 до 65535".into());
+        return Err(t!("укажите порт от 1 до 65535").to_string());
     }
     let hashes = links
         .iter()
@@ -291,6 +323,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         Store::open(data_dir()?)?,
         NetOptions::default(),
     )?);
+    engine.start_language()?;
     let state = engine.store.load()?;
     if state.enabled && state.client.is_some() {
         let engine = engine.clone();
@@ -304,8 +337,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         tauri::async_runtime::spawn(update::watch(app.handle().clone()));
     }
 
-    let open = MenuItem::with_id(app, "open", "Открыть", true, None::<&str>)?;
-    let exit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "", true, None::<&str>)?;
+    let exit = MenuItem::with_id(app, "quit", "", true, None::<&str>)?;
     TrayIconBuilder::new()
         .icon(app.default_window_icon().ok_or("нет значка")?.clone())
         .tooltip("TorrentSpeedy")
@@ -327,6 +360,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .build(app)?;
+    let menu = TrayMenu { open, exit };
+    menu.translate()?;
+    app.manage(menu);
 
     // Обновление дописывает свой ключ в конец, поэтому важен последний.
     let start = std::env::args().rfind(|a| a == HIDDEN || a == SHOW);
@@ -360,6 +396,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             status,
+            language,
             set_enabled,
             set_name,
             suggested_name,

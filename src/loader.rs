@@ -25,6 +25,7 @@ use crate::{
     client::{Snapshot, parse_hash},
     say,
     state::now,
+    t,
 };
 
 /// Этот порт открывает `loader-setup.sh`.
@@ -67,7 +68,10 @@ pub enum Source {
 
 impl Source {
     pub fn torrent(file: &[u8]) -> Result<Self> {
-        ensure!(file.len() <= MAX_TORRENT, "torrent-файл слишком большой");
+        ensure!(
+            file.len() <= MAX_TORRENT,
+            t!("torrent-файл слишком большой")
+        );
         Ok(Self::Torrent(BASE64.encode(file)))
     }
 }
@@ -96,7 +100,7 @@ pub struct JobView {
     done: u64,
     down: u64,
     state: JobState,
-    error: Option<String>,
+    pub error: Option<String>,
     /// Кто попросил скачать. Приходит только владельцу.
     by: BTreeSet<EndpointId>,
 }
@@ -178,9 +182,10 @@ struct Core {
 
 impl Loader {
     pub fn open(dir: &Path) -> Result<Self> {
-        fs::create_dir_all(dir).with_context(|| format!("не создать папку {}", dir.display()))?;
+        fs::create_dir_all(dir)
+            .with_context(|| t!("не создать папку {path}", path = dir.display()))?;
         let jobs = match fs::read(dir.join("jobs.json")) {
-            Ok(b) => serde_json::from_slice(&b).context("список загрузок повреждён")?,
+            Ok(b) => serde_json::from_slice(&b).context(t!("список загрузок повреждён"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Jobs::new(),
             Err(e) => return Err(e.into()),
         };
@@ -227,7 +232,7 @@ impl Loader {
         core.remove(&hash).await?;
         ensure!(
             core.jobs.len() < MAX_JOBS,
-            "на сервере уже {MAX_JOBS} раздач, уберите лишние"
+            t!("на сервере уже {MAX_JOBS} раздач, уберите лишние", MAX_JOBS)
         );
         if let Source::Torrent(file) = &source {
             #[derive(Deserialize)]
@@ -249,7 +254,7 @@ impl Loader {
         };
         core.jobs.insert(hash.clone(), job);
         core.save()?;
-        say!("Качаю {hash}");
+        say!(t!("Качаю {hash}", hash));
         core.refresh().await
     }
 
@@ -260,8 +265,11 @@ impl Loader {
         let job = core
             .jobs
             .get_mut(hash)
-            .context("такой раздачи на сервере нет")?;
-        ensure!(owner || job.by.contains(&who), "эту раздачу заказали не вы");
+            .context(t!("такой раздачи на сервере нет"))?;
+        ensure!(
+            owner || job.by.contains(&who),
+            t!("эту раздачу заказали не вы")
+        );
         job.by.remove(&who);
         if owner || job.by.is_empty() {
             core.remove(hash).await?;
@@ -320,7 +328,7 @@ fn add_command(hash: &str, source: &Source, done: bool) -> serde_json::Value {
 }
 
 fn gigabytes(bytes: i64) -> String {
-    format!("{:.1} ГБ", bytes.max(0) as f64 / 1e9)
+    t!("{n} ГБ", n = format!("{:.1}", bytes.max(0) as f64 / 1e9))
 }
 
 impl Core {
@@ -375,7 +383,7 @@ impl Core {
             if p.state == JobState::Ready && job.ready.is_none() {
                 job.ready = Some(now());
                 changed = true;
-                say!("Скачано: {}", p.name);
+                say!(t!("Скачано: {name}", name = p.name));
             }
             if let Some(e) = p.error.take() {
                 job.error = Some(e);
@@ -419,14 +427,14 @@ impl Core {
         let spare = self.status.spare();
         let need = size as i64 - spare;
         let Some(evict) = to_evict(&self.jobs, &self.status, need) else {
-            bail!(
-                "на сервере не хватает места: нужно {}, свободно {}",
-                gigabytes(size as i64),
-                gigabytes(spare)
-            );
+            bail!(t!(
+                "на сервере не хватает места: нужно {need}, свободно {free}",
+                need = gigabytes(size as i64),
+                free = gigabytes(spare)
+            ));
         };
         for hash in evict {
-            say!("Освобождаю место: удаляю {hash}");
+            say!(t!("Освобождаю место: удаляю {hash}", hash));
             self.remove(&hash).await?;
         }
         Ok(())
@@ -468,7 +476,7 @@ impl Core {
             Err(e) => {
                 // Процесс убивается вместе с этой записью, при следующем вызове запустится новый.
                 self.process = None;
-                Err(e).context("загрузчик не работает")
+                Err(e).context(t!("загрузчик не работает"))
             }
         }
     }
@@ -492,10 +500,10 @@ impl Process {
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .context("не запустить python3")?;
+            .context(t!("не запустить python3"))?;
         Ok(Self {
-            stdin: child.stdin.take().context("нет stdin")?,
-            stdout: BufReader::new(child.stdout.take().context("нет stdout")?).lines(),
+            stdin: child.stdin.take().context(t!("нет stdin"))?,
+            stdout: BufReader::new(child.stdout.take().context(t!("нет stdout"))?).lines(),
             _child: child,
         })
     }
@@ -513,8 +521,8 @@ impl Process {
         });
         let line = answer
             .await
-            .context("нет ответа")??
-            .context("процесс завершился")?;
+            .context(t!("нет ответа"))??
+            .context(t!("процесс завершился"))?;
         Ok(serde_json::from_str(&line)?)
     }
 }

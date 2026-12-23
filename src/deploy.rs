@@ -20,7 +20,7 @@ use russh::{
 use serde::{Deserialize, Serialize};
 use tokio::time::timeout;
 
-use crate::{engine::LoaderSetup, relay::Relay};
+use crate::{engine::LoaderSetup, i18n::foreign, relay::Relay, t};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// На слабом сервере установка Docker занимает несколько минут.
@@ -82,7 +82,7 @@ fn clean_address(address: &str) -> Result<String> {
         !a.is_empty()
             && a.bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b".:-".contains(&c)),
-        "неверный адрес сервера"
+        t!("неверный адрес сервера")
     );
     Ok(a.into())
 }
@@ -96,11 +96,11 @@ async fn connect(address: &str, port: u16, verify: Verify) -> Result<Handle<Veri
     let connecting = client::connect(Arc::new(config), (address, port), verify);
     // VPN может «открыть» соединение и к выключенному серверу, поэтому ограничиваем всё вместе.
     let Ok(result) = timeout(CONNECT_TIMEOUT, connecting).await else {
-        bail!("сервер не отвечает по SSH, проверьте адрес и порт");
+        bail!(t!("сервер не отвечает по SSH, проверьте адрес и порт"));
     };
     match result {
-        Err(russh::Error::UnknownKey) => bail!("ключ сервера изменился, вход отменён"),
-        result => result.context("не подключиться к серверу по SSH"),
+        Err(russh::Error::UnknownKey) => bail!(t!("ключ сервера изменился, вход отменён")),
+        result => result.context(t!("не подключиться к серверу по SSH")),
     }
 }
 
@@ -114,14 +114,15 @@ pub async fn host_key(address: &str, port: u16) -> Result<HostKey> {
     };
     let result = connect(&address, port, verify).await;
     let Some(key) = seen.lock().unwrap().take() else {
-        return Err(result.err().context("сервер не показал свой ключ")?);
+        return Err(result.err().context(t!("сервер не показал свой ключ"))?);
     };
     let known = match check_known_hosts(&address, port, &key) {
         Ok(known) => known,
-        Err(russh::keys::Error::KeyChanged { .. }) => bail!(
+        Err(russh::keys::Error::KeyChanged { .. }) => bail!(t!(
             "ключ сервера не такой, как в прошлый раз. Если сервер переустановили, \
-             выполните ssh-keygen -R {address}. Если нет, не продолжайте"
-        ),
+             выполните ssh-keygen -R {address}. Если нет, не продолжайте",
+            address
+        )),
         // Файла known_hosts может не быть.
         Err(_) => false,
     };
@@ -201,7 +202,7 @@ pub async fn install(
     server: &Server,
     host_fingerprint: &str,
     job: Install<'_>,
-    progress: impl Fn(&str),
+    progress: impl Fn(String),
 ) -> Result<(Relay, Option<EndpointId>)> {
     let Install { host, email, .. } = job;
     let mut relay = Relay::create(host)?;
@@ -209,15 +210,15 @@ pub async fn install(
     relay.setup_script(email, job.again)?;
     ensure!(
         job.owner.is_none() || !LOADER.is_empty(),
-        "в этой сборке программы нет загрузчика для сервера, установите выпущенную версию"
+        t!("в этой сборке программы нет загрузчика для сервера, установите выпущенную версию")
     );
     let host = relay.host();
 
-    progress("Подключаюсь к серверу...");
+    progress(t!("Подключаюсь к серверу...").to_string());
     let session = login(server, host_fingerprint).await?;
     let root = Root::new(&session, server).await?;
 
-    progress("Проверяю домен...");
+    progress(t!("Проверяю домен...").to_string());
     let facts = root.run(&inspect_script(&host), |_| {}).await?;
     let facts = Facts::parse(&facts);
     facts.check_domain(&host, server.address.trim())?;
@@ -228,14 +229,14 @@ pub async fn install(
     }
 
     let script = relay.setup_script(email, job.again)?;
-    let installing = root.run(&script, &progress);
+    let installing = root.run(&script, |line| progress(foreign(line)));
     timeout(INSTALL_TIMEOUT, installing)
         .await
-        .context("установка идёт слишком долго")??;
+        .context(t!("установка идёт слишком долго"))??;
 
     let mut loader = None;
     if let Some(owner) = job.owner {
-        progress("Передаю загрузчик на сервер...");
+        progress(t!("Передаю загрузчик на сервер...").to_string());
         let program = root.upload(LOADER).await?;
         let setup = LoaderSetup {
             owner,
@@ -244,15 +245,15 @@ pub async fn install(
         let script = loader_script(&program, &setup)?;
         let installing = root.run(&script, |line| {
             if !line.starts_with(LOADER_ID) {
-                progress(line);
+                progress(foreign(line));
             }
         });
         let output = timeout(INSTALL_TIMEOUT, installing)
             .await
-            .context("установка идёт слишком долго")??;
+            .context(t!("установка идёт слишком долго"))??;
         let id = output.lines().find_map(|l| l.strip_prefix(LOADER_ID));
         let id = id.and_then(|id| id.trim().parse().ok());
-        loader = Some(id.context("сервер не сообщил ключ загрузчика")?);
+        loader = Some(id.context(t!("сервер не сообщил ключ загрузчика"))?);
     }
     let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
     Ok((relay, loader))
@@ -278,24 +279,30 @@ async fn login(server: &Server, host_fingerprint: &str) -> Result<Handle<Verify>
     let (result, hint) = match &server.auth {
         Auth::Password { password } => (
             session.authenticate_password(user, password).await?,
-            "сервер не принял пароль. Возможно, вход по паролю на нём запрещён, тогда нужен ключ",
+            t!(
+                "сервер не принял пароль. Возможно, вход по паролю на нём запрещён, тогда нужен ключ"
+            ),
         ),
         Auth::Key { path, passphrase } => {
             let passphrase = Some(passphrase.as_str()).filter(|p| !p.is_empty());
             let key = match load_secret_key(path, passphrase) {
                 Err(russh::keys::Error::KeyIsEncrypted) => {
-                    bail!("ключ защищён паролем, введите его")
+                    bail!(t!("ключ защищён паролем, введите его"))
                 }
                 Err(russh::keys::Error::SshKey(_)) if passphrase.is_some() => {
-                    bail!("не открыть ключ, проверьте его пароль")
+                    bail!(t!("не открыть ключ, проверьте его пароль"))
                 }
-                key => key.with_context(|| format!("не прочитать ключ {}", path.display()))?,
+                key => {
+                    key.with_context(|| t!("не прочитать ключ {path}", path = path.display()))?
+                }
             };
             let hash = session.best_supported_rsa_hash().await?.flatten();
             let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
             (
                 session.authenticate_publickey(user, key).await?,
-                "сервер не принял ключ. Проверьте имя пользователя и то, что ключ добавлен на сервер",
+                t!(
+                    "сервер не принял ключ. Проверьте имя пользователя и то, что ключ добавлен на сервер"
+                ),
             )
         }
     };
@@ -336,7 +343,7 @@ impl<'a> Root<'a> {
                 && file
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c)),
-            "сервер вернул неверное имя файла"
+            t!("сервер вернул неверное имя файла")
         );
         Ok(file.into())
     }
@@ -364,17 +371,19 @@ impl Output {
         }
         // Наш скрипт пишет понятную причину, для остального показываем конец вывода.
         if let Some((_, why)) = self.stderr.rsplit_once("ОШИБКА: ") {
-            bail!("{}", why.trim());
+            bail!(foreign(why.trim()));
         }
         if self.stderr.contains("sudo:") {
-            bail!("нет прав root: sudo не принял пароль или требует его. Войдите как root");
+            bail!(t!(
+                "нет прав root: sudo не принял пароль или требует его. Войдите как root"
+            ));
         }
         let tail: Vec<_> = self.stderr.trim().lines().rev().take(3).collect();
         let tail: Vec<_> = tail.into_iter().rev().collect();
         match (self.status, tail.is_empty()) {
-            (None, _) => bail!("связь с сервером оборвалась, попробуйте ещё раз"),
-            (Some(code), true) => bail!("команда на сервере завершилась с кодом {code}"),
-            (_, false) => bail!("ошибка на сервере: {}", tail.join("; ")),
+            (None, _) => bail!(t!("связь с сервером оборвалась, попробуйте ещё раз")),
+            (Some(code), true) => bail!(t!("команда на сервере завершилась с кодом {code}", code)),
+            (_, false) => bail!(t!("ошибка на сервере: {text}", text = tail.join("; "))),
         }
     }
 }
@@ -484,18 +493,25 @@ impl Facts {
         let outside = address.parse::<Ipv4Addr>().ok();
         let target = outside
             .or(self.own.first().copied())
-            .map_or("адрес этого сервера".into(), |a| {
-                a.to_string()
-            });
+            .map_or(t!("адрес этого сервера").to_string(), |a| a.to_string());
         ensure!(
             !self.domain.is_empty(),
-            "домен {host} пока никуда не указывает. Направьте его на {target}"
+            t!(
+                "домен {host} пока никуда не указывает. Направьте его на {target}",
+                host,
+                target
+            )
         );
         let ours = |a: &Ipv4Addr| a.is_loopback() || outside == Some(*a) || self.own.contains(a);
         if let Some(other) = self.domain.iter().find(|a| !ours(a)) {
             // Подключались по имени: внешнего адреса не знаем, решит проверка сертификата.
             if outside.is_some() {
-                bail!("домен {host} указывает на {other}, а нужно на {target}");
+                bail!(t!(
+                    "домен {host} указывает на {other}, а нужно на {target}",
+                    host,
+                    other,
+                    target
+                ));
             }
         }
         Ok(())
