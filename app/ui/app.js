@@ -118,10 +118,16 @@ function loaderText(l) {
     : jobs.length ? `Скачано ${count(jobs.length, "раздача", "раздачи", "раздач")}` : "Готов качать")];
 }
 
+/** Пока клиент открывается, повторно запускать его не предлагаем. */
+let launchedAt = -Infinity;
 function drawClient(c, running) {
+  const starting = c.can_launch && performance.now() - launchedAt < START_LIMIT;
+  $("client-launch").hidden = !c.can_launch || starting;
   $("client-name").textContent = CLIENTS[c.kind];
   let state = "", text = "Проверю, когда включите";
-  if (running && c.error) [state, text] = ["bad", capital(c.error)];
+  if (starting) [state, text] = ["wait", `Запускаю ${CLIENTS[c.kind]}…`];
+  else if (c.can_launch) [state, text] = ["bad", "Не запущен"];
+  else if (running && c.error) [state, text] = ["bad", capital(c.error)];
   else if (running) {
     state = "ok";
     text = c.torrents
@@ -235,7 +241,14 @@ function drawManual() {
 }
 $("setup-form").onchange = drawManual;
 $("setup-cancel").onclick = () => (show("home"), drawHome());
-$("client").onclick = () => openSetup();
+$("client-change").onclick = () => openSetup();
+$("client-launch").onclick = async (e) => {
+  await run(e.currentTarget, null, async () => {
+    await invoke("launch_client");
+    launchedAt = performance.now();
+  });
+  drawClient(view.client, view.running);
+};
 
 /** После первой настройки сразу включаемся: ради этого программу и ставили. */
 async function finishSetup() {
@@ -442,8 +455,9 @@ $("server-loader").onclick = (e) => {
   loader ? openLoader(loader.id) : openInstall(e.currentTarget, server);
 };
 
+const INSTALL_PARTS = ["install-form", "install-confirm", "install-found", "install-setup", "install-progress", "install-done"];
 function installPart(name) {
-  for (const id of ["install-form", "install-confirm", "install-progress", "install-done"]) $(id).hidden = id !== name;
+  for (const id of INSTALL_PARTS) $(id).hidden = id !== name;
 }
 const byKey = () => $("install-form").elements.auth.value === "key";
 function drawAuth() {
@@ -454,11 +468,14 @@ function drawAuth() {
 }
 $("install-form").onchange = drawAuth;
 
+let wanted = null; // имя сервера, к которому добавляют загрузку торрентов
+let found = null; // что уже стоит на сервере
+let fingerprint = "";
+
 /** `host`: сервер уже работает, к нему добавляют загрузку торрентов. */
-const openInstall = (button, host) => run(button, null, async () => {
+const openInstall = (button, host = null) => run(button, null, async () => {
   const keys = await invoke("ssh_keys");
-  if (host) $("ssh-host").value = host;
-  $("ssh-loader").checked = Boolean(host);
+  wanted = host;
   $("ssh-keys").replaceChildren(...keys.map((k) => new Option("", k)));
   $("ssh-key").value ||= keys[0] ?? "";
   $("install-error").textContent = "";
@@ -468,9 +485,11 @@ const openInstall = (button, host) => run(button, null, async () => {
 });
 $("server-install").onclick = (e) => openInstall(e.currentTarget);
 $("install-back").onclick = () => (forgetPassword(), openServers());
-$("install-cancel").onclick = () => installPart("install-form");
+for (const b of document.querySelectorAll("[data-install-cancel]")) {
+  b.onclick = () => ($("install-error").textContent = "", installPart("install-form"));
+}
 $("install-finish").onclick = () => {
-  const loader = $("ssh-loader").checked && ownLoader(server);
+  const loader = ownLoader(server);
   loader ? openLoader(loader.id) : openServers();
 };
 
@@ -478,47 +497,113 @@ function forgetPassword() {
   $("ssh-password").value = "";
 }
 
-let fingerprint = "";
-$("install-form").onsubmit = (e) => run(submitter(e), "install-error", async () => {
-  const key = await invoke("server_key", { address: $("ssh-address").value, port: Number($("ssh-port").value) });
-  fingerprint = key.fingerprint;
-  $("install-fingerprint").textContent = fingerprint;
-  $("install-fingerprint-note").textContent = key.known
-    ? "Сервер знакомый: его ключ уже записан на этом компьютере."
-    : "С этого компьютера на этот сервер ещё не заходили. Отпечаток его ключа:";
-  $("install-fingerprint").hidden = key.known;
-  $("install-fingerprint").nextElementSibling.hidden = key.known;
-  $("install-plan").textContent = $("ssh-loader").checked
-    ? "Программа поставит Docker, если его нет, откроет порты 443, 7842 и 26910 и запустит два контейнера: для связи и для загрузки торрентов. Остальное на сервере не изменится."
-    : "Программа поставит Docker, если его нет, откроет порты 443 и 7842 и запустит один контейнер. Остальное на сервере не изменится.";
-  installPart("install-confirm");
-});
-
-$("install-go").onclick = (e) => run(e.currentTarget, "install-error", async () => {
+function sshAccess() {
   const password = $("ssh-password").value;
   const auth = byKey()
     ? { kind: "key", path: $("ssh-key").value.trim(), passphrase: password }
     : { kind: "password", password };
-  const progress = new Channel();
-  progress.onmessage = (line) => { if (line) $("install-step").textContent = line; };
-  $("install-step").textContent = "Подключаюсь к серверу...";
+  return {
+    server: { address: $("ssh-address").value, port: Number($("ssh-port").value), user: $("ssh-user").value, auth },
+    fingerprint,
+  };
+}
+
+/** Показывает ход работы, а при ошибке возвращает на шаг `back`. */
+const work = (button, back, first, long, action) => run(button, "install-error", async () => {
+  $("install-step").textContent = first;
+  $("install-long").hidden = !long;
   installPart("install-progress");
   try {
-    server = await invoke("install_server", {
-      server: { address: $("ssh-address").value, port: Number($("ssh-port").value), user: $("ssh-user").value, auth },
-      fingerprint, host: $("ssh-host").value, email: $("ssh-email").value,
-      loader: $("ssh-loader").checked, progress,
-    });
+    await action();
   } catch (error) {
-    installPart("install-form");
+    installPart(back);
     throw error;
   }
+}).then(() => $("install-error").scrollIntoView({ block: "nearest" }));
+
+$("install-form").onsubmit = (e) => {
+  const button = submitter(e);
+  run(button, "install-error", async () => {
+    const key = await invoke("server_key", { address: $("ssh-address").value, port: Number($("ssh-port").value) });
+    fingerprint = key.fingerprint;
+    $("install-fingerprint").textContent = fingerprint;
+    key.known ? lookAtServer(button) : installPart("install-confirm");
+  });
+};
+$("install-trust").onclick = (e) => lookAtServer(e.currentTarget);
+
+const lookAtServer = (button) => work(button, "install-form", "Смотрю, что уже есть на сервере…", false, async () => {
+  found = await invoke("look_at_server", sshAccess());
+  // Работающий сервер, к которому просили добавить загрузку: спрашивать не о чем.
+  if (!found || (wanted === found.host && found.running && found.loader === "none")) openSetupPart(false);
+  else openFound();
+});
+
+const LOADER_TEXT = {
+  none: "Загрузка торрентов на нём не включена, её можно добавить потом.",
+  stopped: "Загрузка торрентов установлена, но не работает. Её исправит переустановка.",
+  mine: "Загрузка торрентов тоже подключится.",
+  other: "",
+};
+function openFound() {
+  const { host, running, loader } = found;
+  $("found-host").textContent = host;
+  $("found-text").textContent = running
+    ? `Можно просто подключить его, на сервере ничего не изменится. ${LOADER_TEXT[loader]}`.trim()
+    : "Но сейчас он не работает. Переустановите его: коды, которые вы отправили друзьям, останутся рабочими.";
+  $("found-take").checked = false;
+  $("found-loader").hidden = !running || loader !== "other";
+  $("found-connect").hidden = !running;
+  $("found-again").className = running ? "secondary" : "primary";
+  installPart("install-found");
+}
+$("found-again").onclick = () => openSetupPart(true);
+
+$("found-connect").onclick = (e) => work(e.currentTarget, "install-found", "Подключаюсь к серверу…", false, async () => {
+  const args = { ...sshAccess(), takeLoader: $("found-take").checked, progress: progress() };
+  await installed(await invoke("connect_server", args));
+});
+
+let again = false;
+function openSetupPart(reinstall) {
+  again = reinstall;
+  $("ssh-host").value = found?.host ?? wanted ?? $("ssh-host").value;
+  $("ssh-email").value = found?.email || $("ssh-email").value;
+  $("ssh-loader").checked = Boolean(wanted) || (found?.loader ?? "none") !== "none";
+  $("install-go").textContent = again ? "Переустановить" : "Установить";
+  drawPlan();
+  installPart("install-setup");
+}
+function drawPlan() {
+  const loader = $("ssh-loader").checked;
+  const plan = again
+    ? "Программа пересоздаст контейнеры на сервере, связь через него прервётся на минуту. Если домен прежний, коды у друзей продолжат работать. Скачанное останется."
+    : `Программа поставит Docker, если его нет, откроет порты ${loader ? "443, 7842 и 26910 и запустит два контейнера: для связи и для загрузки торрентов" : "443 и 7842 и запустит один контейнер"}. Остальное на сервере не изменится.`;
+  const taken = loader && found?.loader === "other"
+    ? " Загрузкой торрентов сейчас управляет другая копия TorrentSpeedy, она и её друзья потеряют к ней доступ." : "";
+  $("install-plan").textContent = plan + taken;
+}
+$("ssh-loader").onchange = drawPlan;
+
+function progress() {
+  const channel = new Channel();
+  channel.onmessage = (line) => { if (line) $("install-step").textContent = line; };
+  return channel;
+}
+
+$("install-setup").onsubmit = (e) => work(submitter(e), "install-setup", "Подключаюсь к серверу…", true, async () => {
+  const what = { host: $("ssh-host").value, email: $("ssh-email").value, loader: $("ssh-loader").checked, again };
+  await installed(await invoke("install_server", { ...sshAccess(), what, progress: progress() }));
+});
+
+async function installed(host) {
+  server = host;
   forgetPassword();
   $("install-host").textContent = server;
-  $("install-access").hidden = !$("ssh-loader").checked;
-  installPart("install-done");
   await refresh();
-}).then(() => $("install-error").scrollIntoView({ block: "nearest" }));
+  $("install-access").hidden = !ownLoader(server);
+  installPart("install-done");
+}
 $("install-copy").onclick = (e) => run(e.currentTarget, null, () => copyServer(server));
 
 // ---- выбор раздач ----

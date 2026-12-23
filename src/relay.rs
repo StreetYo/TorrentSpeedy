@@ -97,7 +97,8 @@ impl Relay {
     }
 
     /// Скрипт для сервера. Секрет лежит в файле, а не в командной строке.
-    pub fn setup_script(&self, email: &str) -> Result<String> {
+    /// `again`: пересоздать контейнер, даже если на сервере всё уже так и настроено.
+    pub fn setup_script(&self, email: &str, again: bool) -> Result<String> {
         ensure!(
             email
                 .split_once('@')
@@ -113,6 +114,7 @@ impl Relay {
             .replace("{{HOST}}", host)
             .replace("{{EMAIL}}", email)
             .replace("{{TOKEN}}", &self.token)
+            .replace("{{AGAIN}}", if again { "yes" } else { "no" })
             .replace("{{IMAGE}}", IMAGE))
     }
 }
@@ -310,9 +312,9 @@ mod tests {
     #[test]
     fn script_is_filled_in() {
         let r = Relay::create("myrelay.duckdns.org").unwrap();
-        let s = r.setup_script("me@example.org").unwrap();
+        let s = r.setup_script("me@example.org", false).unwrap();
         assert!(!s.contains('\r') && s.contains(&r.token));
-        for key in ["{{HOST", "{{EMAIL", "{{TOKEN", "{{IMAGE"] {
+        for key in ["{{HOST", "{{EMAIL", "{{TOKEN", "{{IMAGE", "{{AGAIN"] {
             assert!(!s.contains(key), "{key}");
         }
         for bad in [
@@ -322,7 +324,7 @@ mod tests {
             "$(id)@example.org",
             "a@b.c\nx",
         ] {
-            assert!(r.setup_script(bad).is_err(), "{bad}");
+            assert!(r.setup_script(bad, false).is_err(), "{bad}");
         }
     }
 }

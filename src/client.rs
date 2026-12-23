@@ -52,13 +52,13 @@ impl std::fmt::Display for WrongPassword {
 
 impl std::error::Error for WrongPassword {}
 
-/// Закрыт или ещё не успел открыть Web API.
+/// Клиент закрыт или ещё не успел запуститься. Внутри текст для пользователя.
 #[derive(Debug)]
-pub struct NotRunning;
+pub struct NotRunning(String);
 
 impl std::fmt::Display for NotRunning {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("qBittorrent не запущен")
+        f.write_str(&self.0)
     }
 }
 
@@ -172,11 +172,12 @@ impl TorrentClient {
 async fn probe(snapshot: Snapshot) -> Result<Snapshot> {
     let addr = snapshot.listen.context("порт раздачи неизвестен")?;
     let open = timeout(Duration::from_secs(2), TcpStream::connect(addr)).await;
-    ensure!(
-        matches!(open, Ok(Ok(_))),
-        "торрент-клиент не запущен: порт {} не отвечает",
-        addr.port()
-    );
+    if !matches!(open, Ok(Ok(_))) {
+        let port = addr.port();
+        bail!(NotRunning(format!(
+            "торрент-клиент не запущен: порт {port} не отвечает"
+        )));
+    }
     Ok(snapshot)
 }
 
@@ -279,7 +280,7 @@ impl Qbittorrent {
             };
             let r = match req.send().await {
                 Ok(r) => r,
-                Err(e) if e.is_connect() => bail!(NotRunning),
+                Err(e) if e.is_connect() => bail!(NotRunning("qBittorrent не запущен".into())),
                 Err(e) => return Err(e).context("qBittorrent не отвечает"),
             };
             if r.status() == StatusCode::FORBIDDEN && attempt == 0 {

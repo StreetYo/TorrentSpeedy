@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use iroh::{EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
@@ -23,7 +23,7 @@ use crate::{
     net::{FriendStatus, Node, RelayState},
     relay::{self, NetOptions, Relay},
     say,
-    setup::{QbHome, utorrent_dir},
+    setup::{QbHome, utorrent_dir, utorrent_exe},
     state::{ClientConfig, DEFAULT_NAME, Friend, InviteCode, State, Store, clean_name, now},
 };
 
@@ -72,6 +72,47 @@ pub struct View {
     notices: Vec<String>,
 }
 
+/// Что поставить на сервер.
+#[derive(Deserialize)]
+pub struct InstallRequest {
+    host: String,
+    email: String,
+    /// Качать торренты через этот сервер.
+    loader: bool,
+    /// Пересоздать и то, что уже работает.
+    again: bool,
+}
+
+/// Что программа нашла на сервере, на который её попросили зайти. Токена здесь нет, он нужен только ядру.
+#[derive(Serialize)]
+pub struct FoundServer {
+    host: String,
+    email: String,
+    running: bool,
+    loader: FoundLoader,
+}
+
+#[derive(Serialize, Clone, Copy, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum FoundLoader {
+    None,
+    Stopped,
+    Mine,
+    /// Им управляет другая копия программы.
+    Other,
+}
+
+impl FoundLoader {
+    fn of(server: &deploy::Installed, me: EndpointId) -> Self {
+        match &server.loader {
+            None => Self::None,
+            Some(l) if l.id.is_none() => Self::Stopped,
+            Some(l) if l.owner == Some(me) => Self::Mine,
+            Some(_) => Self::Other,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct ClientView {
     kind: &'static str,
@@ -82,6 +123,8 @@ struct ClientView {
     /// Сколько из них ускоряется.
     active: Option<usize>,
     error: Option<String>,
+    /// Клиент закрыт, и программа может запустить его сама.
+    can_launch: bool,
 }
 
 #[derive(Serialize)]
@@ -329,24 +372,82 @@ impl Engine {
         self.restart().await
     }
 
+    /// Узнаёт, не стоит ли на сервере уже всё, что нужно. Ничего не меняет.
+    pub async fn look_at_server(
+        &self,
+        server: &deploy::Server,
+        fingerprint: &str,
+    ) -> Result<Option<FoundServer>> {
+        let found = deploy::look(server, fingerprint).await?;
+        Ok(found.map(|s| FoundServer {
+            host: s.relay.host(),
+            loader: FoundLoader::of(&s, self.id()),
+            email: s.email,
+            running: s.running,
+        }))
+    }
+
+    /// Подключает уже настроенный сервер, ничего на нём не переустанавливая.
+    /// `take_loader`: забрать себе загрузчик, которым управляет другая копия программы.
+    pub async fn connect_server(
+        &self,
+        server: &deploy::Server,
+        fingerprint: &str,
+        take_loader: bool,
+        progress: impl Fn(&str),
+    ) -> Result<String> {
+        let _busy = self.installing_server.lock().await;
+        progress("Читаю настройки сервера...");
+        let found = deploy::look(server, fingerprint).await?;
+        let found = found.context("на этом сервере TorrentSpeedy не установлен")?;
+        let state = FoundLoader::of(&found, self.id());
+        let deploy::Installed { relay, loader, .. } = found;
+        progress("Проверяю связь с этого компьютера...");
+        relay::check(&relay).await.context(
+            "на сервере всё установлено, но отсюда он недоступен. Проверьте, что в панели хостера \
+             открыты порты 443/tcp и 7842/udp, или переустановите",
+        )?;
+        let mine = state == FoundLoader::Mine || (state == FoundLoader::Other && take_loader);
+        if mine && state == FoundLoader::Other {
+            progress("Переключаю загрузку торрентов на эту программу...");
+            let setup = LoaderSetup {
+                owner: self.id(),
+                relay: relay.clone(),
+            };
+            deploy::adopt_loader(server, fingerprint, &setup).await?;
+        }
+        let loader = loader.and_then(|l| l.id).filter(|_| mine);
+        say!("{}: подключён готовый сервер.", relay.host());
+        self.keep_server(relay, loader).await
+    }
+
+    async fn keep_server(&self, relay: Relay, loader: Option<EndpointId>) -> Result<String> {
+        let host = relay.host();
+        if let Some(id) = loader {
+            self.store.update(|s| s.add_own_loader(id, &host))?;
+        }
+        self.save_server(relay).await?;
+        Ok(host)
+    }
+
     /// Ставит relay на сервер пользователя. Доступ к серверу нигде не сохраняется.
     pub async fn install_server(
         &self,
         server: &deploy::Server,
         fingerprint: &str,
-        host: &str,
-        email: &str,
-        loader: bool,
+        what: &InstallRequest,
         progress: impl Fn(&str),
     ) -> Result<String> {
         let _busy = self.installing_server.lock().await;
-        let known = self.server(&host.trim().to_ascii_lowercase()).ok();
-        let owner = loader.then(|| self.id());
+        let host = what.host.trim();
+        let known = self.server(&host.to_ascii_lowercase()).ok();
+        let owner = what.loader.then(|| self.id());
         let job = deploy::Install {
             host,
-            email: email.trim(),
+            email: what.email.trim(),
             known,
             owner,
+            again: what.again,
         };
         let (relay, loader) = deploy::install(server, fingerprint, job, &progress).await?;
         progress("Проверяю связь с этого компьютера...");
@@ -354,13 +455,8 @@ impl Engine {
             "сервер установлен, но отсюда недоступен. Проверьте, что в панели хостера \
              открыты порты 443/tcp и 7842/udp, и попробуйте ещё раз",
         )?;
-        let host = relay.host();
-        say!("{host}: сервер установлен.");
-        if let Some(id) = loader {
-            self.store.update(|s| s.add_own_loader(id, &host))?;
-        }
-        self.save_server(relay).await?;
-        Ok(host)
+        say!("{}: сервер установлен.", relay.host());
+        self.keep_server(relay, loader).await
     }
 
     // ---- выбор раздач ----
@@ -551,6 +647,29 @@ impl Engine {
         Ok(QbStep::Ready)
     }
 
+    /// Запускает закрытый торрент-клиент.
+    pub fn launch_client(&self) -> Result<()> {
+        let client = self.store.load()?.client;
+        match client.context("сначала выберите торрент-клиент")? {
+            ClientConfig::Qbittorrent { .. } => {
+                let home = QbHome::find().context("qBittorrent не найден на этом компьютере")?;
+                ensure!(
+                    !home.running(),
+                    "qBittorrent уже открыт, но не отвечает программе. Если он только что \
+                     запустился, подождите. Иначе нажмите «Сменить» и выберите его ещё раз"
+                );
+                self.launch(&home)
+            }
+            ClientConfig::Utorrent { dir } => {
+                let exe =
+                    utorrent_exe(&dir).context("не найден файл µTorrent, откройте его сами")?;
+                let started = std::process::Command::new(exe).spawn();
+                started.map(|_| ()).context("не запустить µTorrent")
+            }
+            _ => bail!("эту программу нужно открыть самому"),
+        }
+    }
+
     fn launch(&self, home: &QbHome) -> Result<()> {
         let mut launched = self.launched.lock().unwrap();
         if launched.is_none_or(|t| t.elapsed() > LAUNCH_PAUSE) {
@@ -627,6 +746,13 @@ impl Engine {
             only_chosen,
             error: self.error.lock().unwrap().clone(),
             client: client.map(|c| {
+                let stopped = matches!(&status, Some(Err(e)) if e.stopped);
+                let can_launch = stopped
+                    && match &c {
+                        ClientConfig::Qbittorrent { .. } => true,
+                        ClientConfig::Utorrent { dir } => utorrent_exe(dir).is_some(),
+                        _ => false,
+                    };
                 let (kind, port, hashes) = match c {
                     ClientConfig::Qbittorrent { .. } => ("qbittorrent", 0, vec![]),
                     ClientConfig::Utorrent { .. } => ("utorrent", 0, vec![]),
@@ -639,7 +765,8 @@ impl Engine {
                     hashes,
                     torrents: counts.map(|(all, _)| all),
                     active: counts.map(|(_, active)| active),
-                    error: status.and_then(|s| s.err()),
+                    error: status.and_then(|s| s.err()).map(|e| e.text),
+                    can_launch,
                 }
             }),
             friends: friends

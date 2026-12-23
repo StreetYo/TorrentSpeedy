@@ -144,6 +144,14 @@ pub fn utorrent_dir() -> Option<PathBuf> {
         .find(|d: &PathBuf| is_utorrent(d))
 }
 
+/// Программа обычно лежит рядом со своими настройками.
+pub fn utorrent_exe(dir: &Path) -> Option<PathBuf> {
+    ["uTorrent.exe", "BitTorrent.exe"]
+        .map(|f| dir.join(f))
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
 fn is_utorrent(dir: &Path) -> bool {
     dir.join("settings.dat").exists() && dir.join("resume.dat").exists()
 }

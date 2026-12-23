@@ -48,9 +48,13 @@ button:disabled { opacity: .55; }
 
 .line { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 11px 14px; border-radius: 10px; }
 #client, #choice-open, .card { background: var(--card); border: 1px solid var(--line); }
-.line:hover { background: light-dark(#e9efed, #26302d); }
+button.line:hover { background: light-dark(#e9efed, #26302d); }
 .grow { flex: 1; min-width: 0; }
 .link { color: var(--accent); font-size: 13px; }
+button.link { padding: 6px 0; }
+button.link:hover { text-decoration: underline; }
+#client > button { flex: none; }
+#client-launch { padding: 6px 12px; font-size: 13px; }
 .dot { flex: none; width: 10px; height: 10px; border-radius: 50%; background: light-dark(#b4c1bc, #55645e); }
 .dot.ok { background: #23a67f; }
 .dot.wait { background: var(--wait); }
@@ -86,7 +90,7 @@ fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-direction: colu
 .choice:has(:checked) { border-color: var(--accent); }
 .choice:has(:disabled) { opacity: .55; }
 .choice input, .check input { margin: 4px 0 0; accent-color: var(--accent); }
-.check { display: flex; gap: 9px; }
+.check { display: flex; align-items: flex-start; gap: 9px; }
 .check input { flex: none; }
 #manual { display: flex; flex-direction: column; gap: 14px; }
 .error { color: var(--bad); }

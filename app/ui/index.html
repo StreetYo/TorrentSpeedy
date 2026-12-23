@@ -83,11 +83,12 @@
     <button id="switch" role="switch" aria-checked="false" aria-label="Ускорение"><span></span></button>
   </section>
 
-  <button id="client" class="line">
+  <div id="client" class="line">
     <span class="dot"></span>
     <span class="grow"><b id="client-name"></b><small id="client-text"></small></span>
-    <span class="link">Сменить</span>
-  </button>
+    <button id="client-launch" class="primary" hidden>Запустить</button>
+    <button id="client-change" class="link">Сменить</button>
+  </div>
   <button id="choice-open" class="line">
     <span class="grow"><b>Что ускорять</b><small id="choice-text"></small></span>
     <span class="link">Выбрать</span>
@@ -165,8 +166,9 @@
 
 <main id="install" hidden>
   <h1>Свой сервер</h1>
+  <p class="error" id="install-error" role="alert"></p>
   <form id="install-form">
-    <p class="note">Подойдёт любой VPS с Ubuntu или Debian. Хватит самого дешёвого, важен запас трафика.</p>
+    <p class="note">Подойдёт любой VPS с Ubuntu или Debian. Хватит самого дешёвого, важен запас трафика. Если на нём уже стоит TorrentSpeedy, программа это увидит и предложит подключиться.</p>
     <div class="pair">
       <label class="field"><span>IP-адрес сервера</span><input id="ssh-address" autocomplete="off" spellcheck="false" required></label>
       <label class="field small"><span>Порт SSH</span><input id="ssh-port" type="number" min="1" max="65535" value="22" required></label>
@@ -185,8 +187,38 @@
     <label class="field">
       <span id="ssh-password-label">Пароль</span>
       <input id="ssh-password" type="password" autocomplete="off">
-      <small>Нужен только на время установки, программа его не сохраняет.</small>
+      <small>Нужен только сейчас, программа его не сохраняет.</small>
     </label>
+    <div class="buttons">
+      <button type="button" class="plain" id="install-back">Назад</button>
+      <button class="primary">Подключиться</button>
+    </div>
+  </form>
+  <div id="install-confirm" hidden>
+    <p>С этого компьютера на этот сервер ещё не заходили. Отпечаток его ключа:</p>
+    <p class="code" id="install-fingerprint"></p>
+    <p class="note">Если хостер показывает отпечаток в своей панели, сверьте их. Они должны совпасть.</p>
+    <div class="buttons">
+      <button class="plain" data-install-cancel>Отмена</button>
+      <button class="primary" id="install-trust">Продолжить</button>
+    </div>
+  </div>
+  <div id="install-found" hidden>
+    <p>На этом сервере уже стоит TorrentSpeedy: <b id="found-host"></b></p>
+    <p id="found-text"></p>
+    <label class="check" id="found-loader">
+      <input type="checkbox" id="found-take">
+      <span>Управлять загрузкой торрентов из этой программы
+        <small>Сейчас ею управляет другая копия TorrentSpeedy. Она и её друзья потеряют доступ к загрузке, а связь через сервер у них останется.</small>
+      </span>
+    </label>
+    <div class="buttons">
+      <button class="plain" data-install-cancel>Отмена</button>
+      <button class="secondary" id="found-again">Переустановить</button>
+      <button class="primary" id="found-connect">Подключить</button>
+    </div>
+  </div>
+  <form id="install-setup" hidden>
     <label class="field">
       <span>Домен</span>
       <input id="ssh-host" placeholder="myserver.duckdns.org" autocomplete="off" spellcheck="false" required>
@@ -203,25 +235,15 @@
         <small>Он будет скачивать раздачи для вас и друзей, которым вы разрешите. Адрес сервера увидят другие участники раздачи, поэтому за пиратские файлы хостеру могут пожаловаться.</small>
       </span>
     </label>
-    <p class="error" id="install-error" role="alert"></p>
+    <p class="note" id="install-plan"></p>
     <div class="buttons">
-      <button type="button" class="plain" id="install-back">Назад</button>
-      <button class="primary">Подключиться</button>
-    </div>
-  </form>
-  <div id="install-confirm" hidden>
-    <p id="install-fingerprint-note">С этого компьютера на этот сервер ещё не заходили. Отпечаток его ключа:</p>
-    <p class="code" id="install-fingerprint"></p>
-    <p class="note">Если хостер показывает отпечаток в своей панели, сверьте их. Они должны совпасть.</p>
-    <p id="install-plan"></p>
-    <div class="buttons">
-      <button class="plain" id="install-cancel">Отмена</button>
+      <button type="button" class="plain" data-install-cancel>Назад</button>
       <button class="primary" id="install-go">Установить</button>
     </div>
-  </div>
+  </form>
   <div id="install-progress" hidden>
     <div class="wait"><span class="spinner"></span><p id="install-step" role="status"></p></div>
-    <p class="note">Обычно занимает от одной до пяти минут. Не закрывайте программу.</p>
+    <p class="note" id="install-long">Обычно занимает от одной до пяти минут. Не закрывайте программу.</p>
   </div>
   <div id="install-done" hidden>
     <p><b id="install-host"></b> работает и проверен с этого компьютера.</p>

@@ -16,7 +16,7 @@ use tauri_plugin_autostart::ManagerExt;
 use torrentspeedy::{
     client::parse_hash,
     deploy::{self, HostKey, Server},
-    engine::{Engine, Found, QbStep, TorrentView, View, data_dir},
+    engine::{Engine, Found, FoundServer, InstallRequest, QbStep, TorrentView, View, data_dir},
     log,
     relay::NetOptions,
     say,
@@ -130,20 +130,50 @@ async fn server_key(address: String, port: u16) -> Answer<HostKey> {
     deploy::host_key(&address, port).await.map_err(text)
 }
 
+#[tauri::command(async)]
+fn launch_client(app: App) -> Answer<()> {
+    app.launch_client().map_err(text)
+}
+
 #[tauri::command]
-async fn install_server(
+async fn look_at_server(
     app: App<'_>,
     server: Server,
     fingerprint: String,
-    host: String,
-    email: String,
-    loader: bool,
+) -> Answer<Option<FoundServer>> {
+    app.look_at_server(&server, &fingerprint)
+        .await
+        .map_err(text)
+}
+
+#[tauri::command]
+async fn connect_server(
+    app: App<'_>,
+    server: Server,
+    fingerprint: String,
+    take_loader: bool,
     progress: Channel<String>,
 ) -> Answer<String> {
     let progress = |line: &str| {
         let _ = progress.send(line.into());
     };
-    app.install_server(&server, &fingerprint, &host, &email, loader, progress)
+    app.connect_server(&server, &fingerprint, take_loader, progress)
+        .await
+        .map_err(text)
+}
+
+#[tauri::command]
+async fn install_server(
+    app: App<'_>,
+    server: Server,
+    fingerprint: String,
+    what: InstallRequest,
+    progress: Channel<String>,
+) -> Answer<String> {
+    let progress = |line: &str| {
+        let _ = progress.send(line.into());
+    };
+    app.install_server(&server, &fingerprint, &what, progress)
         .await
         .map_err(text)
 }
@@ -340,6 +370,9 @@ fn main() {
             remove_server,
             ssh_keys,
             server_key,
+            launch_client,
+            look_at_server,
+            connect_server,
             install_server,
             torrents,
             only_chosen,

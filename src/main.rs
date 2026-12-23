@@ -220,7 +220,7 @@ async fn relay_command(engine: &Engine, cmd: RelayCommand) -> Result<()> {
             {
                 relay = old;
             }
-            std::fs::write(&out, relay.setup_script(&email)?)
+            std::fs::write(&out, relay.setup_script(&email, false)?)
                 .with_context(|| format!("не записать {}", out.display()))?;
             store.update(|s| {
                 s.add_relay(relay.clone());

@@ -151,6 +151,49 @@ pub struct Install<'a> {
     pub known: Option<Relay>,
     /// Кто управляет загрузчиком. `None`: загрузчик не нужен.
     pub owner: Option<EndpointId>,
+    /// Пересоздать контейнер relay, даже если он уже работает с такими же настройками.
+    pub again: bool,
+}
+
+/// Relay, который уже стоит на сервере.
+#[derive(Debug, PartialEq)]
+pub struct Installed {
+    pub relay: Relay,
+    pub email: String,
+    pub running: bool,
+    pub loader: Option<InstalledLoader>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct InstalledLoader {
+    /// Пусто, если загрузчик установлен, но не работает.
+    pub id: Option<EndpointId>,
+    pub owner: Option<EndpointId>,
+}
+
+/// Смотрит, что уже стоит на сервере. Ничего на нём не меняет.
+pub async fn look(server: &Server, host_fingerprint: &str) -> Result<Option<Installed>> {
+    let session = login(server, host_fingerprint).await?;
+    let root = Root::new(&session, server).await?;
+    let facts = root.run(&inspect_script(""), |_| {}).await?;
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    Ok(Facts::parse(&facts).installed())
+}
+
+/// Передаёт работающий загрузчик программе `setup.owner`, у прежней доступ пропадает.
+pub async fn adopt_loader(
+    server: &Server,
+    host_fingerprint: &str,
+    setup: &LoaderSetup,
+) -> Result<()> {
+    let session = login(server, host_fingerprint).await?;
+    let root = Root::new(&session, server).await?;
+    let script = include_str!("loader-adopt.sh")
+        .replace('\r', "")
+        .replace("{{SETUP}}", &serde_json::to_string(setup)?);
+    root.run(&script, |_| {}).await?;
+    let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
+    Ok(())
 }
 
 /// Ставит relay и, если просили, загрузчик. Возвращает адрес relay с токеном и ключ загрузчика.
@@ -163,7 +206,7 @@ pub async fn install(
     let Install { host, email, .. } = job;
     let mut relay = Relay::create(host)?;
     // Проверяем почту до входа на сервер.
-    relay.setup_script(email)?;
+    relay.setup_script(email, job.again)?;
     ensure!(
         job.owner.is_none() || !LOADER.is_empty(),
         "в этой сборке программы нет загрузчика для сервера, установите выпущенную версию"
@@ -184,7 +227,7 @@ pub async fn install(
         relay = known;
     }
 
-    let script = relay.setup_script(email)?;
+    let script = relay.setup_script(email, job.again)?;
     let installing = root.run(&script, &progress);
     timeout(INSTALL_TIMEOUT, installing)
         .await
@@ -375,7 +418,8 @@ async fn exec(
     })
 }
 
-/// Только читает: что уже установлено и куда указывает домен. Имя уже проверено в `Relay::create`.
+/// Только читает: что уже установлено и куда указывает домен. Имя уже проверено в `Relay::create`,
+/// пустое имя: домен ещё не известен.
 fn inspect_script(host: &str) -> String {
     include_str!("relay-inspect.sh")
         .replace('\r', "")
@@ -386,6 +430,11 @@ fn inspect_script(host: &str) -> String {
 struct Facts {
     installed_host: String,
     installed_token: String,
+    installed_email: String,
+    running: bool,
+    /// Ключ загрузчика, пустой, если тот не работает. `None`: загрузчик не установлен.
+    loader: Option<String>,
+    loader_owner: Option<EndpointId>,
     domain: Vec<Ipv4Addr>,
     own: Vec<Ipv4Addr>,
 }
@@ -397,6 +446,10 @@ impl Facts {
             match key {
                 "host" => f.installed_host = value.into(),
                 "token" => f.installed_token = value.into(),
+                "email" => f.installed_email = value.into(),
+                "relay" => f.running = value == "on",
+                "loader" => f.loader = Some(value.into()),
+                "owner" => f.loader_owner = value.parse().ok(),
                 "dns" => f.domain.extend(value.parse::<Ipv4Addr>()),
                 "ip" => f.own.extend(value.parse::<Ipv4Addr>()),
                 _ => {}
@@ -410,6 +463,20 @@ impl Facts {
         let t = &self.installed_token;
         let ok = !t.is_empty() && t.len() <= 200 && t.bytes().all(|c| c.is_ascii_alphanumeric());
         (ok && self.installed_host == host).then(|| t.clone())
+    }
+
+    fn installed(&self) -> Option<Installed> {
+        let mut relay = Relay::create(&self.installed_host).ok()?;
+        relay.token = self.token(&self.installed_host)?;
+        Some(Installed {
+            relay,
+            email: self.installed_email.clone(),
+            running: self.running,
+            loader: self.loader.as_ref().map(|id| InstalledLoader {
+                id: id.parse().ok(),
+                owner: self.loader_owner,
+            }),
+        })
     }
 
     fn check_domain(&self, host: &str, address: &str) -> Result<()> {
@@ -466,6 +533,32 @@ mod tests {
         assert_eq!(f.token("a.org").as_deref(), Some("abc123"));
         assert_eq!(f.token("b.org"), None);
         assert_eq!(Facts::parse("token=a\"b\nhost=a.org").token("a.org"), None);
+    }
+
+    #[test]
+    fn finds_what_is_already_installed() {
+        let look = |text: &str| Facts::parse(text).installed();
+        assert_eq!(look("ip=10.0.0.5"), None);
+        assert_eq!(look("host=a.org\nip=10.0.0.5"), None, "без токена");
+        assert_eq!(look("host=a.org'; id\ntoken=abc123"), None);
+
+        let found = look("token=abc123\nhost=a.org\nemail=me@a.org\nrelay=on").unwrap();
+        assert_eq!(found.relay.host(), "a.org");
+        assert_eq!(found.relay.token, "abc123");
+        assert_eq!((&*found.email, found.running), ("me@a.org", true));
+        assert_eq!(found.loader, None);
+
+        let [id, owner] = [(); 2].map(|()| iroh::SecretKey::generate().public());
+        let base = "token=abc123\nhost=a.org\n";
+        let found = look(&format!("{base}loader={id}\nowner={owner}")).unwrap();
+        let loader = |id| {
+            let owner = Some(owner);
+            Some(InstalledLoader { id, owner })
+        };
+        assert!(!found.running);
+        assert_eq!(found.loader, loader(Some(id)));
+        let stopped = look(&format!("{base}loader=\nowner={owner}")).unwrap();
+        assert_eq!(stopped.loader, loader(None));
     }
 
     #[test]

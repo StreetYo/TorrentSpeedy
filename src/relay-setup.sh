@@ -6,6 +6,8 @@ set -euo pipefail
 
 HOST='{{HOST}}'
 IMAGE='{{IMAGE}}'
+# «yes»: пересоздать контейнер, даже если настройки те же. Сертификат и токен сохраняются.
+AGAIN='{{AGAIN}}'
 NAME=torrentspeedy-relay
 DIR=/opt/torrentspeedy-relay
 
@@ -49,7 +51,7 @@ wait_ready() {
 if command -v docker >/dev/null; then
     docker info >/dev/null 2>&1 || fail "Docker установлен, но не запущен"
     running=$(docker inspect -f '{{.State.Running}} {{.Config.Image}}' "$NAME" 2>/dev/null || true)
-    if [ "$running" = "true $IMAGE" ] && [ "$(cat "$DIR/relay.toml" 2>/dev/null)" = "$CONFIG" ]; then
+    if [ "$AGAIN" != yes ] && [ "$running" = "true $IMAGE" ] && [ "$(cat "$DIR/relay.toml" 2>/dev/null)" = "$CONFIG" ]; then
         echo "Relay уже установлен с такими же настройками, ничего не меняю."
         wait_ready
     fi

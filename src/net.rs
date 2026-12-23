@@ -26,7 +26,7 @@ use tokio::{
 use serde::Serialize;
 
 use crate::{
-    client::{LocalTorrent, Snapshot, TorrentClient},
+    client::{LocalTorrent, NotRunning, Snapshot, TorrentClient},
     loader::{Ask, Loader, MAX_ANSWER, MAX_ASK, Report},
     relay::Relay,
     say,
@@ -112,11 +112,19 @@ pub enum RelayState {
     Denied,
 }
 
+/// Почему торрент-клиент недоступен.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClientError {
+    pub text: String,
+    /// Он просто закрыт, его можно запустить.
+    pub stopped: bool,
+}
+
 pub struct Node {
     pub endpoint: Endpoint,
     store: Store,
     client: TorrentClient,
-    client_error: Mutex<Option<String>>,
+    client_error: Mutex<Option<ClientError>>,
     relay_state: Mutex<RelayState>,
     traffic: Mutex<HashMap<EndpointId, Arc<Traffic>>>,
     /// Новости для окна программы, каждая показывается один раз.
@@ -137,7 +145,10 @@ impl Node {
             endpoint,
             store,
             client,
-            client_error: Mutex::new(Some("подключаюсь к торрент-клиенту".into())),
+            client_error: Mutex::new(Some(ClientError {
+                text: "подключаюсь к торрент-клиенту".into(),
+                stopped: false,
+            })),
             relay_state: Mutex::default(),
             traffic: Mutex::default(),
             notices: Mutex::default(),
@@ -167,7 +178,7 @@ impl Node {
     }
 
     /// Почему клиент недоступен или сколько в нём подходящих раздач и сколько из них ускоряется.
-    pub fn client_status(&self) -> std::result::Result<(usize, usize), String> {
+    pub fn client_status(&self) -> std::result::Result<(usize, usize), ClientError> {
         match &*self.client_error.lock().unwrap() {
             Some(e) => Err(e.clone()),
             None => Ok((
@@ -262,13 +273,20 @@ impl Node {
             };
             let (mut snap, state, error) = match read.await {
                 Ok((snap, state)) => (snap, state, None),
-                Err(e) => (Default::default(), State::default(), Some(format!("{e:#}"))),
+                Err(e) => {
+                    let error = ClientError {
+                        text: format!("{e:#}"),
+                        stopped: e.is::<NotRunning>(),
+                    };
+                    (Default::default(), State::default(), Some(error))
+                }
             };
             let picked = state.pick(&snap.hashes);
             *self.available.lock().unwrap() = std::mem::replace(&mut snap.hashes, picked);
             let old = std::mem::replace(&mut *self.client_error.lock().unwrap(), error.clone());
             if old != error {
-                say!("Клиент: {}", error.as_deref().unwrap_or("отвечает"));
+                let text = error.as_ref().map_or("отвечает", |e| &*e.text);
+                say!("Клиент: {text}");
             }
             self.snapshot.send_if_modified(|old| {
                 let changed = *old != snap;
