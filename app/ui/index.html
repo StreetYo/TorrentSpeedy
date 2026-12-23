@@ -88,6 +88,10 @@
     <span class="grow"><b id="client-name"></b><small id="client-text"></small></span>
     <span class="link">Сменить</span>
   </button>
+  <button id="choice-open" class="line">
+    <span class="grow"><b>Что ускорять</b><small id="choice-text"></small></span>
+    <span class="link">Выбрать</span>
+  </button>
 
   <section id="friends">
     <h2>Друзья</h2>
@@ -117,6 +121,23 @@
     <button class="primary" id="server-install">Установить свой</button>
   </div>
   <div class="buttons"><button class="plain" id="servers-back">Назад</button></div>
+</main>
+
+<main id="choice" hidden>
+  <h1>Что ускорять</h1>
+  <label class="line card">
+    <span class="grow"><b>Только выбранные раздачи</b><small>На остальные программа не тратит ни канал, ни компьютер: друзья их не видят и не качают.</small></span>
+    <input type="checkbox" class="toggle" role="switch" id="only-chosen">
+  </label>
+  <p class="error" id="choice-error" role="alert"></p>
+  <p class="note" id="choice-all">Сейчас ускоряются все активные раздачи, кроме закрытых трекеров.</p>
+  <section id="choice-some">
+    <h2>Раздачи</h2>
+    <ul id="choices"></ul>
+    <p class="none" id="choices-none"></p>
+    <p class="note">Новые раздачи сначала выключены. То, что вы отдали серверу, включается само.</p>
+  </section>
+  <div class="buttons"><button class="plain" id="choice-back">Назад</button></div>
 </main>
 
 <main id="loader" hidden>

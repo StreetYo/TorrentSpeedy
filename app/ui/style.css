@@ -47,7 +47,7 @@ button:disabled { opacity: .55; }
 .on #switch:focus-visible { outline-color: #fff; }
 
 .line { display: flex; align-items: center; gap: 12px; width: 100%; text-align: left; padding: 11px 14px; border-radius: 10px; }
-#client { background: var(--card); border: 1px solid var(--line); }
+#client, #choice-open, .card { background: var(--card); border: 1px solid var(--line); }
 .line:hover { background: light-dark(#e9efed, #26302d); }
 .grow { flex: 1; min-width: 0; }
 .link { color: var(--accent); font-size: 13px; }
@@ -60,12 +60,12 @@ button:disabled { opacity: .55; }
 
 #friends { flex: 1; min-height: 0; }
 #friends h2 { padding: 4px 14px; color: var(--muted); }
-#list, #server-list, #loaders, #loader ul { list-style: none; margin: 0; padding: 0; }
+#list, #server-list, #loaders, #choices, #loader ul { list-style: none; margin: 0; padding: 0; }
 #empty, .none { padding: 8px 14px; color: var(--muted); }
 #loaders-title { margin-top: 10px; }
-#loader h2 { padding: 4px 14px; color: var(--muted); }
+#loader h2, #choice h2 { padding: 4px 14px; color: var(--muted); }
 #loader li > button { flex: none; padding: 6px 12px; font-size: 13px; }
-#access .note { padding: 4px 14px; }
+#access .note, #choice .note { padding: 4px 14px; }
 .toggle { appearance: none; flex: none; width: 44px; height: 26px; margin: 0; border-radius: 13px; background: light-dark(#a9b8b3, #4a5853); transition: background .2s; }
 .toggle::before { content: ""; display: block; width: 20px; height: 20px; margin: 3px; border-radius: 50%; background: #fff; transition: transform .2s; }
 .toggle:checked { background: #23a67f; }

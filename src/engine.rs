@@ -14,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 
 use crate::{
-    client::{LocalTorrent, NotRunning, Qbittorrent, TorrentClient, WrongPassword, save_password},
+    client::{
+        LocalTorrent, NotRunning, Qbittorrent, TorrentClient, WrongPassword, parse_hash,
+        save_password,
+    },
     deploy,
     loader::{Ask, Report},
     net::{FriendStatus, Node, RelayState},
@@ -58,6 +61,8 @@ pub struct View {
     running: bool,
     error: Option<String>,
     client: Option<ClientView>,
+    /// Ускоряются не все раздачи, а только отмеченные.
+    only_chosen: bool,
     friends: Vec<FriendView>,
     /// Свои серверы, по имени.
     servers: Vec<String>,
@@ -74,7 +79,16 @@ struct ClientView {
     port: u16,
     hashes: Vec<String>,
     torrents: Option<usize>,
+    /// Сколько из них ускоряется.
+    active: Option<usize>,
     error: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct TorrentView {
+    #[serde(flatten)]
+    torrent: LocalTorrent,
+    chosen: bool,
 }
 
 #[derive(Serialize)]
@@ -349,6 +363,43 @@ impl Engine {
         Ok(host)
     }
 
+    // ---- выбор раздач ----
+
+    /// Раздачи торрент-клиента, которые можно ускорять и отдавать серверу.
+    pub async fn torrents(&self) -> Result<Vec<TorrentView>> {
+        let all = self.working_node()?.torrents().await?;
+        let chosen = self.store.load()?.chosen;
+        let view = |torrent: LocalTorrent| TorrentView {
+            chosen: chosen.contains(&torrent.hash),
+            torrent,
+        };
+        Ok(all.into_iter().map(view).collect())
+    }
+
+    /// Ускорять только отмеченные раздачи или все.
+    pub fn set_only_chosen(&self, on: bool) -> Result<()> {
+        self.change_choice(|s| s.only_chosen = on)
+    }
+
+    pub fn choose_torrent(&self, hash: &str, on: bool) -> Result<()> {
+        let hash = parse_hash(hash)?;
+        self.change_choice(|s| {
+            if on {
+                s.chosen.insert(hash);
+            } else {
+                s.chosen.remove(&hash);
+            }
+        })
+    }
+
+    fn change_choice(&self, change: impl FnOnce(&mut State)) -> Result<()> {
+        self.store.update(|s| {
+            change(s);
+            Ok(())
+        })?;
+        self.node().map_or(Ok(()), |n| n.apply_choice())
+    }
+
     // ---- загрузка через сервер ----
 
     /// Готовит папку данных на самом сервере. Скачанное и ключ при повторной установке остаются.
@@ -369,15 +420,12 @@ impl Engine {
         self.node().context("сначала включите программу")
     }
 
-    /// Незаконченные раздачи из торрент-клиента, которые можно отдать серверу.
-    pub async fn unfinished(&self) -> Result<Vec<LocalTorrent>> {
-        self.working_node()?.unfinished().await
-    }
-
     pub async fn load_through(&self, loader: &str, hash: &str) -> Result<()> {
         self.working_node()?
             .load_through(parse_id(loader)?, hash)
-            .await
+            .await?;
+        // Иначе сервер скачает раздачу, а забрать её будет нельзя.
+        self.choose_torrent(hash, true)
     }
 
     pub async fn unload(&self, loader: &str, hash: &str) -> Result<()> {
@@ -541,6 +589,7 @@ impl Engine {
             client,
             friends,
             relays,
+            only_chosen,
             ..
         } = self.store.load()?;
         let node = self.node();
@@ -571,9 +620,11 @@ impl Engine {
             })
             .collect();
         let status = node.as_ref().map(|n| n.client_status());
+        let counts = status.as_ref().and_then(|s| s.as_ref().ok().copied());
         Ok(View {
             name,
             running: node.is_some(),
+            only_chosen,
             error: self.error.lock().unwrap().clone(),
             client: client.map(|c| {
                 let (kind, port, hashes) = match c {
@@ -586,7 +637,8 @@ impl Engine {
                     kind,
                     port,
                     hashes,
-                    torrents: status.as_ref().and_then(|s| s.as_ref().ok().copied()),
+                    torrents: counts.map(|(all, _)| all),
+                    active: counts.map(|(_, active)| active),
                     error: status.and_then(|s| s.err()),
                 }
             }),

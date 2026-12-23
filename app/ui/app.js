@@ -19,7 +19,7 @@ let busy = false; // пока переключатель работает, оп�
 
 function show(name) {
   screen = name;
-  for (const id of ["setup", "qb", "home", "servers", "loader", "install"]) $(id).hidden = id !== name;
+  for (const id of ["setup", "qb", "home", "servers", "choice", "loader", "install"]) $(id).hidden = id !== name;
 }
 
 let toastTimer;
@@ -132,6 +132,12 @@ function drawClient(c, running) {
   $("client-text").textContent = text;
 }
 
+function choiceText({ only_chosen, running, client }) {
+  if (!only_chosen) return "Все раздачи";
+  if (!running || client.active === null) return "Только выбранные раздачи";
+  return client.active ? `Только выбранные: ${client.active} из ${client.torrents}` : "Ничего не выбрано, обмена с друзьями не будет";
+}
+
 function drawHome() {
   const { running, friends, error } = view;
   drawUpdate();
@@ -146,6 +152,7 @@ function drawHome() {
       : `В сети ${online} из ${count(friends.length, "друга", "друзей", "друзей")}`;
   }
   drawClient(view.client, running);
+  $("choice-text").textContent = choiceText(view);
   drawFriends(view);
   const states = {
     connecting: "подключаюсь",
@@ -169,6 +176,7 @@ async function refresh() {
   view.notices.forEach(toast);
   if (!screen) view.client ? show("home") : await openSetup();
   if (screen === "home") drawHome();
+  if (screen === "choice") drawChoice();
   if (screen === "loader") drawLoader();
 }
 
@@ -513,11 +521,65 @@ $("install-go").onclick = (e) => run(e.currentTarget, "install-error", async () 
 }).then(() => $("install-error").scrollIntoView({ block: "nearest" }));
 $("install-copy").onclick = (e) => run(e.currentTarget, null, () => copyServer(server));
 
+// ---- выбор раздач ----
+
+let torrents = null; // раздачи из клиента, null: ещё не спрашивали
+let torrentsAt = 0;
+
+/** Список раздач меняется редко, поэтому спрашиваем его реже, чем состояние. */
+async function askTorrents(now) {
+  if (!now && performance.now() - torrentsAt < 5000) return;
+  torrentsAt = performance.now();
+  torrents = await invoke("torrents").catch(() => null);
+  torrents?.sort((a, b) => a.name.localeCompare(b.name));
+  if (screen === "choice") drawChoice();
+  if (screen === "loader") drawLoader();
+}
+
+const shortHash = (h) => `Раздача ${h.slice(0, 8)}`;
+const ready = (t) => t.progress === null ? "" : t.progress === 1 ? "Скачано" : `Скачано ${Math.floor(t.progress * 100)}%`;
+
+$("choice-open").onclick = () => {
+  torrents = null;
+  $("choice-error").textContent = "";
+  show("choice");
+  drawChoice();
+  askTorrents(true);
+};
+$("choice-back").onclick = () => (show("home"), drawHome());
+
+function drawChoice() {
+  const { only_chosen: only, running, client } = view;
+  const box = $("only-chosen");
+  if (!box.disabled) box.checked = only;
+  $("choice-all").hidden = only;
+  $("choice-some").hidden = !only;
+  if (!only) return;
+  if (running) askTorrents();
+  const all = running ? torrents ?? [] : [];
+  fill($("choices"), "person-row", all, (t) => t.hash, (row, t) => {
+    row.querySelector("b").textContent = t.name || shortHash(t.hash);
+    row.querySelector("small").textContent = ready(t);
+    const box = row.querySelector("input");
+    if (!box.disabled) box.checked = t.chosen;
+    box.onchange = () => {
+      t.chosen = box.checked;
+      choose(box, "choose_torrent", { hash: t.hash, on: t.chosen });
+    };
+  });
+  $("choices-none").hidden = all.length > 0;
+  $("choices-none").textContent = !running ? "Список появится, когда вы включите программу."
+    : client.error ? capital(client.error)
+    : torrents ? "Активных раздач нет. Закрытые трекеры сюда не попадают." : "Проверяю торрент-клиент…";
+}
+
+const choose = (box, command, args) =>
+  run(box, "choice-error", () => invoke(command, args)).then(refresh).then(() => askTorrents(true));
+$("only-chosen").onchange = (e) => choose(e.currentTarget, "only_chosen", { on: e.currentTarget.checked });
+
 // ---- загрузка через сервер ----
 
 let loaderId = "";
-let torrents = null; // незаконченные раздачи из клиента, null: ещё не спрашивали
-let torrentsAt = 0;
 
 function openLoader(id) {
   loaderId = id;
@@ -528,14 +590,6 @@ function openLoader(id) {
   drawLoader();
 }
 $("loader-back").onclick = () => (show("home"), drawHome());
-
-/** Список раздач меняется редко, поэтому спрашиваем его реже, чем состояние. */
-async function askTorrents() {
-  if (performance.now() - torrentsAt < 5000) return;
-  torrentsAt = performance.now();
-  torrents = await invoke("unfinished").catch(() => null);
-  if (screen === "loader") drawLoader();
-}
 
 function jobText(j, own) {
   const names = (own ? j.by : []).map((id) => view.friends.find((f) => f.id === id)?.name ?? "вы");
@@ -548,8 +602,6 @@ function jobText(j, own) {
     : `${percent}% из ${size(j.size)}${j.down > 1000 ? `, ${size(j.down)}/с` : ""}`;
   return [state, who].filter(Boolean).join("\n");
 }
-
-const shortHash = (h) => `Раздача ${h.slice(0, 8)}`;
 
 function drawLoader() {
   const l = view.loaders.find((x) => x.id === loaderId);
@@ -580,7 +632,8 @@ function drawLoader() {
   $("jobs-none").hidden = jobs.length > 0;
 
   if (report) askTorrents();
-  const mine = (torrents ?? []).filter((t) => !jobs.some((j) => j.hash === t.hash && !j.error));
+  const unfinished = (torrents ?? []).filter((t) => t.progress === null || t.progress < 1);
+  const mine = unfinished.filter((t) => !jobs.some((j) => j.hash === t.hash && !j.error));
   fill($("torrents"), "action-row", report ? mine : [], (t) => t.hash, (row, t) => {
     row.querySelector("b").textContent = t.name || shortHash(t.hash);
     row.querySelector("small").textContent = t.progress === null ? "" : `У вас ${Math.floor(t.progress * 100)}%`;

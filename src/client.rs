@@ -73,7 +73,7 @@ pub struct Snapshot {
     pub hashes: BTreeSet<String>,
 }
 
-/// Раздача в клиенте, которую можно попросить скачать на сервер.
+/// Раздача в клиенте, как её показать в окне.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocalTorrent {
     pub hash: String,
@@ -128,9 +128,9 @@ impl TorrentClient {
         }
     }
 
-    /// Незаконченные раздачи из тех, что попали в снимок. Приватных среди них нет.
-    pub async fn unfinished(&self, snapshot: &Snapshot) -> Result<Vec<LocalTorrent>> {
-        let mut all = match self {
+    /// Названия и готовность раздач. Среди них есть приватные и остановленные, их отсеивает снимок.
+    pub async fn torrents(&self) -> Result<Vec<LocalTorrent>> {
+        Ok(match self {
             Self::Qbittorrent(q) => q.torrents().await?,
             Self::Utorrent(u) => u.torrents(),
             Self::Manual { hashes, .. } => hashes
@@ -142,9 +142,7 @@ impl TorrentClient {
                 })
                 .collect(),
             Self::Loader(_) => vec![],
-        };
-        all.retain(|t| snapshot.hashes.contains(&t.hash) && t.progress.is_none_or(|p| p < 1.0));
-        Ok(all)
+        })
     }
 
     /// Описание раздачи для сервера: torrent-файл, а если его нет, magnet-ссылка.
@@ -160,11 +158,11 @@ impl TorrentClient {
         }
     }
 
-    /// Добавляет `peer` в общие раздачи, где его ещё нет.
-    pub async fn ensure_peer(&self, hashes: &BTreeSet<String>, peer: SocketAddr) -> Result<()> {
+    /// Добавляет `peer` в раздачу, если его там ещё нет.
+    pub async fn ensure_peer(&self, hash: &str, peer: SocketAddr) -> Result<()> {
         match self {
-            Self::Qbittorrent(q) => q.ensure_peer(hashes, peer).await,
-            Self::Loader(l) => l.ensure_peer(hashes, peer).await,
+            Self::Qbittorrent(q) => q.ensure_peer(hash, peer).await,
+            Self::Loader(l) => l.ensure_peer(hash, peer).await,
             _ => Ok(()),
         }
     }
@@ -383,27 +381,13 @@ impl Qbittorrent {
         })
     }
 
-    async fn ensure_peer(&self, hashes: &BTreeSet<String>, peer: SocketAddr) -> Result<()> {
-        let mut missing = Vec::new();
-        for hash in hashes {
-            let peers: Peers = self
-                .call(
-                    "api/v2/sync/torrentPeers",
-                    &[("hash", hash), ("rid", "0")],
-                    None,
-                )
-                .await?
-                .json()
-                .await?;
-            if !peers.peers.contains_key(&peer.to_string()) {
-                missing.push(hash.as_str());
-            }
-        }
-        if !missing.is_empty() {
-            let form = [
-                ("hashes", &*missing.join("|")),
-                ("peers", &*peer.to_string()),
-            ];
+    async fn ensure_peer(&self, hash: &str, peer: SocketAddr) -> Result<()> {
+        let query = [("hash", hash), ("rid", "0")];
+        let peers = self.call("api/v2/sync/torrentPeers", &query, None).await?;
+        let peers: Peers = peers.json().await?;
+        let peer = peer.to_string();
+        if !peers.peers.contains_key(&peer) {
+            let form = [("hashes", hash), ("peers", &peer)];
             self.call("api/v2/torrents/addPeers", &[], Some(&form))
                 .await?;
         }

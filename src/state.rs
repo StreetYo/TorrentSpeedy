@@ -126,12 +126,26 @@ pub struct State {
     /// Не ставить новые версии без спроса.
     #[serde(default)]
     pub manual_update: bool,
+    /// Ускорять только раздачи из `chosen`, а не все подряд.
+    #[serde(default)]
+    pub only_chosen: bool,
+    #[serde(default)]
+    pub chosen: BTreeSet<String>,
     /// Только на сервере: кто управляет доступом к нему.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<EndpointId>,
 }
 
 impl State {
+    /// Какие из этих раздач ускорять.
+    pub fn pick(&self, all: &BTreeSet<String>) -> BTreeSet<String> {
+        if self.only_chosen {
+            all & &self.chosen
+        } else {
+            all.clone()
+        }
+    }
+
     pub fn friend(&self, id: EndpointId) -> Option<&Friend> {
         self.friends.iter().find(|f| f.id == id)
     }

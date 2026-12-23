@@ -205,13 +205,9 @@ impl Loader {
         })
     }
 
-    pub async fn ensure_peer(&self, hashes: &BTreeSet<String>, peer: SocketAddr) -> Result<()> {
-        let mut core = self.core.lock().await;
-        for hash in hashes {
-            let ask = json!({"do": "peer", "hash": hash, "ip": peer.ip(), "port": peer.port()});
-            core.call::<()>(ask).await?;
-        }
-        Ok(())
+    pub async fn ensure_peer(&self, hash: &str, peer: SocketAddr) -> Result<()> {
+        let ask = json!({"do": "peer", "hash": hash, "ip": peer.ip(), "port": peer.port()});
+        self.core.lock().await.call(ask).await
     }
 
     pub async fn report(&self, who: EndpointId, owner: bool) -> Report {

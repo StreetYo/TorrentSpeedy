@@ -1,7 +1,7 @@
 //! Соединения с друзьями через iroh: приглашения, сверка раздач и туннель.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc, Mutex,
@@ -19,6 +19,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
     sync::watch,
+    task::JoinSet,
     time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
 
@@ -61,7 +62,6 @@ const REPORT_EVERY: Duration = Duration::from_secs(3);
 const LOADER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Сколько ждать прямого пути, прежде чем пустить торрент через relay.
 const SETTLE: Duration = Duration::from_secs(10);
-const FIRST_PORT: u16 = 50001;
 
 const CODE_BYE: u32 = 0;
 const CODE_DENIED: u32 = 1;
@@ -121,7 +121,10 @@ pub struct Node {
     traffic: Mutex<HashMap<EndpointId, Arc<Traffic>>>,
     /// Новости для окна программы, каждая показывается один раз.
     notices: Mutex<Vec<String>>,
+    /// Клиент и те его раздачи, которые нужно ускорять.
     snapshot: watch::Sender<Snapshot>,
+    /// Все раздачи клиента, из которых пользователь выбирает.
+    available: Mutex<BTreeSet<String>>,
     sessions: Mutex<HashMap<EndpointId, Session>>,
     dialing: Mutex<HashSet<EndpointId>>,
     /// Последний ответ каждого сервера, который качает раздачи.
@@ -139,6 +142,7 @@ impl Node {
             traffic: Mutex::default(),
             notices: Mutex::default(),
             snapshot: watch::Sender::new(Snapshot::default()),
+            available: Mutex::default(),
             sessions: Mutex::default(),
             dialing: Mutex::default(),
             reports: Mutex::default(),
@@ -162,12 +166,34 @@ impl Node {
         self.endpoint.close().await;
     }
 
-    /// Почему клиент недоступен или сколько в нём подходящих раздач.
-    pub fn client_status(&self) -> std::result::Result<usize, String> {
+    /// Почему клиент недоступен или сколько в нём подходящих раздач и сколько из них ускоряется.
+    pub fn client_status(&self) -> std::result::Result<(usize, usize), String> {
         match &*self.client_error.lock().unwrap() {
             Some(e) => Err(e.clone()),
-            None => Ok(self.snapshot.borrow().hashes.len()),
+            None => Ok((
+                self.available.lock().unwrap().len(),
+                self.snapshot.borrow().hashes.len(),
+            )),
         }
+    }
+
+    /// Раздачи клиента, которые можно ускорять.
+    pub async fn torrents(&self) -> Result<Vec<LocalTorrent>> {
+        let mut all = self.client.torrents().await?;
+        let available = self.available.lock().unwrap();
+        all.retain(|t| available.contains(&t.hash));
+        Ok(all)
+    }
+
+    /// Применяет новый выбор раздач, не дожидаясь следующего опроса клиента.
+    pub fn apply_choice(&self) -> Result<()> {
+        let hashes = self.store.load()?.pick(&self.available.lock().unwrap());
+        self.snapshot.send_if_modified(|s| {
+            let changed = s.hashes != hashes;
+            s.hashes = hashes;
+            changed
+        });
+        Ok(())
     }
 
     pub fn friend_status(&self, id: EndpointId) -> FriendStatus {
@@ -230,10 +256,16 @@ impl Node {
     async fn poll_client(&self) {
         loop {
             // При ошибке снимок пустой: без сведений о клиенте ничего не сверяем и не пускаем.
-            let (snap, error) = match self.client.snapshot().await {
-                Ok(s) => (s, None),
-                Err(e) => (Snapshot::default(), Some(format!("{e:#}"))),
+            let read = async {
+                let snap = self.client.snapshot().await?;
+                anyhow::Ok((snap, self.store.load()?))
             };
+            let (mut snap, state, error) = match read.await {
+                Ok((snap, state)) => (snap, state, None),
+                Err(e) => (Default::default(), State::default(), Some(format!("{e:#}"))),
+            };
+            let picked = state.pick(&snap.hashes);
+            *self.available.lock().unwrap() = std::mem::replace(&mut snap.hashes, picked);
             let old = std::mem::replace(&mut *self.client_error.lock().unwrap(), error.clone());
             if old != error {
                 say!("Клиент: {}", error.as_deref().unwrap_or("отвечает"));
@@ -458,30 +490,20 @@ impl Node {
 
     async fn serve(self: &Arc<Self>, conn: &Connection, friend: &Friend) -> Result<()> {
         let mut snapshot = self.snapshot.subscribe();
-        let addr = friend_addr(&snapshot.borrow_and_update(), friend.slot);
-        let ip = *addr.ip();
-        // Постоянный порт удобнее клиенту; если он занят, подойдёт любой.
-        let listener = match TcpListener::bind(addr).await {
-            Ok(l) => l,
-            Err(_) => TcpListener::bind((ip, 0))
-                .await
-                .context("не открыть локальный порт")?,
-        };
+        let ip = friend_ip(&snapshot.borrow_and_update(), friend.slot);
         let client_moved = async {
             loop {
                 snapshot.changed().await?;
-                let now = friend_addr(&snapshot.borrow_and_update(), friend.slot);
-                ensure!(now == addr, "у торрент-клиента сменился сетевой адрес");
+                let now = friend_ip(&snapshot.borrow_and_update(), friend.slot);
+                ensure!(now == ip, "у торрент-клиента сменился сетевой адрес");
             }
         };
-        let local = listener.local_addr()?;
         let traffic = self.traffic(friend.id);
         tokio::select! {
             r = self.accept_streams(conn, friend.id, ip, &traffic) => r,
-            r = accept_local(conn, listener, &traffic) => r,
             r = self.watch_friend(friend) => r,
             r = client_moved => r,
-            r = self.sync_loop(conn, friend, local, &traffic) => r,
+            r = self.sync_loop(conn, friend, ip, &traffic) => r,
             r = self.loader_loop(conn, friend) => r,
         }
     }
@@ -551,13 +573,14 @@ impl Node {
         &self,
         conn: &Connection,
         friend: &Friend,
-        local: SocketAddr,
-        traffic: &Traffic,
+        ip: Ipv4Addr,
+        traffic: &Arc<Traffic>,
     ) -> Result<()> {
         let mut snapshot = self.snapshot.subscribe();
         let mut tick = interval(SYNC_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last = String::new();
+        let mut doors = HashMap::new();
         let started = Instant::now();
         loop {
             tokio::select! {
@@ -569,9 +592,11 @@ impl Node {
                 .await
                 .context("друг не отвечает")??;
 
+            // Раздачу остановили, удалили или перестали ускорять: обмен по ней сразу прекращается.
+            doors.retain(|hash, _| common.contains(hash));
             // Пира добавляет одна сторона: два встречных соединения клиенты всё равно закроют.
-            let i_add =
-                self.client.can_add_peers() && (!friend_adds || self.endpoint.id() < friend.id);
+            let me = self.adds();
+            let i_add = me.goes_before(friend_adds, self.endpoint.id() < friend.id);
             // Соединение, начатое через медленный relay, остаётся медленным и на прямом пути.
             let on_relay = !matches!(selected_path(conn), Some(p) if p.is_ip());
             let settling = on_relay && started.elapsed() < SETTLE;
@@ -580,12 +605,13 @@ impl Node {
             }
             if i_add
                 && !settling
-                && !common.is_empty()
-                && let Err(e) = self.client.ensure_peer(&common, local).await
+                && let Err(e) = self
+                    .add_friend_to(&common, &mut doors, conn, friend, ip, traffic)
+                    .await
             {
                 say!("{}: не добавить пира: {e:#}", friend.name);
             }
-            let nobody = !common.is_empty() && !friend_adds && !self.client.can_add_peers();
+            let nobody = !common.is_empty() && me == Adds::No && friend_adds == Adds::No;
             traffic.nobody_adds.store(nobody, Ordering::Relaxed);
             traffic.common.store(common.len(), Ordering::Relaxed);
 
@@ -606,13 +632,47 @@ impl Node {
         }
     }
 
+    /// Подсказывает клиенту адрес друга в каждой общей раздаче.
+    async fn add_friend_to(
+        &self,
+        common: &BTreeSet<String>,
+        doors: &mut HashMap<String, Door>,
+        conn: &Connection,
+        friend: &Friend,
+        ip: Ipv4Addr,
+        traffic: &Arc<Traffic>,
+    ) -> Result<()> {
+        for hash in common {
+            let door = match doors.entry(hash.clone()) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let addr = (door_ip(ip), door_port(friend.slot, hash));
+                    e.insert(Door::open(conn, addr.into(), traffic).await?)
+                }
+            };
+            self.client.ensure_peer(hash, door.addr).await?;
+        }
+        Ok(())
+    }
+
+    fn adds(&self) -> Adds {
+        let bound = |a: SocketAddrV4| !a.ip().is_loopback();
+        if !self.client.can_add_peers() {
+            Adds::No
+        } else if self.snapshot.borrow().listen.is_some_and(bound) {
+            Adds::Reluctantly
+        } else {
+            Adds::Yes
+        }
+    }
+
     /// Отправляет не сами info_hash, а метки с одноразовым ключом:
     /// друг узнаёт только те раздачи, которые есть и у него.
     async fn ask_sync(
         &self,
         conn: &Connection,
         mine: &BTreeSet<String>,
-    ) -> Result<(BTreeSet<String>, bool)> {
+    ) -> Result<(BTreeSet<String>, Adds)> {
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
         let tags = tag_all(&nonce, mine);
@@ -624,12 +684,12 @@ impl Node {
         send.write_all(&msg).await?;
         send.finish()?;
         let reply = recv.read_to_end(1 + MAX_TORRENTS * TAG_LEN).await?;
-        let (can_add, matched) = reply.split_first().context("пустой ответ")?;
+        let (adds, matched) = reply.split_first().context("пустой ответ")?;
         let common = parse_tags(matched)?
             .iter()
             .filter_map(|t| tags.get(t).cloned())
             .collect();
-        Ok((common, *can_add == 1))
+        Ok((common, Adds::from_byte(*adds)))
     }
 
     async fn answer_sync(&self, mut send: SendStream, mut recv: RecvStream) -> Result<()> {
@@ -638,7 +698,7 @@ impl Node {
         let (nonce, theirs) = msg.split_at(32);
         let mine = self.snapshot.borrow().hashes.clone();
         let mine = tag_all(nonce.try_into()?, &mine);
-        let mut reply = vec![self.client.can_add_peers() as u8];
+        let mut reply = vec![self.adds() as u8];
         for t in parse_tags(theirs)?.iter().filter(|t| mine.contains_key(*t)) {
             reply.extend_from_slice(t);
         }
@@ -807,15 +867,10 @@ impl Node {
         Ok(())
     }
 
-    pub async fn unfinished(&self) -> Result<Vec<LocalTorrent>> {
-        let snapshot = self.snapshot.borrow().clone();
-        self.client.unfinished(&snapshot).await
-    }
-
     /// Просит сервер скачать раздачу из нашего клиента.
     pub async fn load_through(&self, id: EndpointId, hash: &str) -> Result<()> {
-        // В снимке нет приватных раздач, поэтому на сервер они не попадут.
-        let known = self.snapshot.borrow().hashes.contains(hash);
+        // Приватных раздач здесь нет, поэтому на сервер они не попадут.
+        let known = self.available.lock().unwrap().contains(hash);
         ensure!(known, "эту раздачу нельзя качать через сервер");
         let ask = Ask::Add {
             hash: hash.into(),
@@ -846,20 +901,100 @@ fn parse_tags(b: &[u8]) -> Result<HashSet<Tag>> {
     Ok(b.as_chunks::<TAG_LEN>().0.iter().copied().collect())
 }
 
+/// Может ли сторона подсказать своему клиенту адрес друга. Старые версии понимают только 1 и 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Adds {
+    No = 0,
+    Yes = 1,
+    /// Клиент привязан к VPN: нового адреса для него не взять, см. `door_ip`.
+    /// Поэтому пусть лучше подсказывает другая сторона.
+    Reluctantly = 2,
+}
+
+impl Adds {
+    fn from_byte(b: u8) -> Self {
+        match b {
+            1 => Self::Yes,
+            2 => Self::Reluctantly,
+            _ => Self::No,
+        }
+    }
+
+    /// Кому подсказывать, если могут оба. При равенстве решает меньший ключ.
+    fn goes_before(self, other: Self, smaller_key: bool) -> bool {
+        match (self, other) {
+            (Self::No, _) => false,
+            (_, Self::No) | (Self::Yes, Self::Reluctantly) => true,
+            (Self::Reluctantly, Self::Yes) => false,
+            _ => smaller_key,
+        }
+    }
+}
+
+/// Локальный адрес друга в одной раздаче. Вместе с ним закрываются и все соединения через него.
+struct Door {
+    addr: SocketAddr,
+    _tasks: JoinSet<()>,
+}
+
+impl Door {
+    async fn open(conn: &Connection, addr: SocketAddr, traffic: &Arc<Traffic>) -> Result<Self> {
+        // Постоянный порт удобнее клиенту; если он занят, подойдёт любой.
+        let listener = match TcpListener::bind(addr).await {
+            Ok(l) => l,
+            Err(_) => TcpListener::bind((addr.ip(), 0))
+                .await
+                .context("не открыть локальный порт")?,
+        };
+        let addr = listener.local_addr()?;
+        let mut tasks = JoinSet::new();
+        tasks.spawn(accept_local(conn.clone(), listener, addr, traffic.clone()));
+        Ok(Self {
+            addr,
+            _tasks: tasks,
+        })
+    }
+}
+
+/// После неудачных подключений qBittorrent надолго забывает про адрес, даже если его подсказать снова.
+/// Поэтому каждый раз берём новый: 127.77.*.N. С адресом VPN-интерфейса так не получится.
+fn door_ip(ip: Ipv4Addr) -> Ipv4Addr {
+    let [a, b, _, d] = ip.octets();
+    match getrandom::u32() {
+        Ok(n) if ip.is_loopback() => Ipv4Addr::new(a, b, n as u8, d),
+        _ => ip,
+    }
+}
+
+/// У каждой раздачи свой порт. Временные порты Windows (с 49152) не занимаем.
+fn door_port(slot: u8, hash: &str) -> u16 {
+    let h = blake3::hash(format!("{slot} {hash}").as_bytes());
+    20_000 + u16::from_le_bytes([h.as_bytes()[0], h.as_bytes()[1]]) % 25_000
+}
+
 /// Наш клиент подключился к локальному адресу друга: ведём соединение в туннель.
 async fn accept_local(
-    conn: &Connection,
+    conn: Connection,
     listener: TcpListener,
-    traffic: &Arc<Traffic>,
-) -> Result<()> {
+    addr: SocketAddr,
+    traffic: Arc<Traffic>,
+) {
+    let mut open = JoinSet::new();
     loop {
-        let (tcp, from) = listener.accept().await?;
+        let accepted = tokio::select! {
+            r = listener.accept() => r,
+            Some(_) = open.join_next() => continue,
+        };
+        let Ok((tcp, from)) = accepted else {
+            sleep(Duration::from_millis(100)).await;
+            continue;
+        };
         // Адрес VPN-интерфейса может быть виден снаружи, пускаем только этот компьютер.
-        if !from.ip().is_loopback() && from.ip() != listener.local_addr()?.ip() {
+        if !from.ip().is_loopback() && from.ip() != addr.ip() {
             continue;
         }
         let (conn, traffic) = (conn.clone(), traffic.clone());
-        tokio::spawn(async move {
+        open.spawn(async move {
             let Ok(Ok((mut send, recv))) = timeout(STEP_TIMEOUT, conn.open_bi()).await else {
                 return;
             };
@@ -870,15 +1005,30 @@ async fn accept_local(
     }
 }
 
+/// Считает открытые соединения. Соединение могут и оборвать, поэтому вычитаем в `drop`.
+struct Counted<'a>(&'a AtomicUsize);
+
+impl<'a> Counted<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::Relaxed);
+        Self(n)
+    }
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn pipe(tcp: TcpStream, send: SendStream, recv: RecvStream, traffic: &Traffic) {
     let _ = tcp.set_nodelay(true);
-    traffic.tunnels.fetch_add(1, Ordering::Relaxed);
+    let _counted = Counted::new(&traffic.tunnels);
     let (from_client, to_client) = tcp.into_split();
     let _ = tokio::try_join!(
         copy_counted(from_client, send, &traffic.up),
         copy_counted(recv, to_client, &traffic.down)
     );
-    traffic.tunnels.fetch_sub(1, Ordering::Relaxed);
 }
 
 async fn copy_counted(
@@ -917,10 +1067,10 @@ fn path_name(conn: &Connection) -> String {
 
 /// Где ждать подключений нашего клиента к другу и откуда самим подключаться к клиенту.
 /// Обычно это отдельный 127.77.0.N, но клиент, привязанный к VPN, до 127.* не достаёт.
-fn friend_addr(snapshot: &Snapshot, slot: u8) -> SocketAddrV4 {
+fn friend_ip(snapshot: &Snapshot, slot: u8) -> Ipv4Addr {
     match snapshot.listen {
-        Some(a) if !a.ip().is_loopback() => SocketAddrV4::new(*a.ip(), FIRST_PORT + slot as u16),
-        _ => SocketAddrV4::new(Ipv4Addr::new(127, 77, 0, slot), FIRST_PORT),
+        Some(a) if !a.ip().is_loopback() => *a.ip(),
+        _ => Ipv4Addr::new(127, 77, 0, slot),
     }
 }
 
@@ -1011,6 +1161,20 @@ mod tests {
         send.write_all(b"hello").await?;
         send.finish()?;
         Ok(timeout(STEP_TIMEOUT, recv.read_to_end(100)).await??)
+    }
+
+    #[test]
+    fn exactly_one_side_adds_peers() {
+        use Adds::*;
+        for me in [No, Yes, Reluctantly] {
+            assert_eq!(Adds::from_byte(me as u8), me);
+            for friend in [No, Yes, Reluctantly] {
+                let sides = [me.goes_before(friend, true), friend.goes_before(me, false)];
+                let adding = sides.iter().filter(|s| **s).count();
+                assert_eq!(adding, usize::from((me, friend) != (No, No)));
+            }
+        }
+        assert!(Yes.goes_before(Reluctantly, false));
     }
 
     #[tokio::test]
@@ -1114,14 +1278,8 @@ mod tests {
         let (a_id, b_id, sa, sb) = (a.id(), b.id(), store(&a), store(&b));
         let code = sa.update(|s| s.create_invite(a_id, 60, now())).unwrap();
         let code = InviteCode::decode(&code).unwrap();
-        // Отдельный номер, чтобы не делить локальный адрес с соседними тестами.
-        const SLOT: u8 = 77;
-        sb.update(|s| {
-            s.add_friend(code.id, "a", Some(code.secret))?;
-            s.friends[0].slot = SLOT;
-            Ok(())
-        })
-        .unwrap();
+        sb.update(|s| s.add_friend(code.id, "a", Some(code.secret)))
+            .unwrap();
         let (na, nb) = (node(a, &sa, port), node(b, &sb, port));
 
         until(&sa, |s| s.friend(b_id).is_some()).await;
@@ -1150,14 +1308,31 @@ mod tests {
         assert!(na.snapshot.borrow().listen.is_some());
 
         let mine = BTreeSet::from([HASH.to_string(), OTHER.to_string()]);
-        let (common, can_add) = nb.ask_sync(&conn, &mine).await.unwrap();
+        let (common, adds) = nb.ask_sync(&conn, &mine).await.unwrap();
         assert_eq!(common, BTreeSet::from([HASH.to_string()]));
-        assert!(!can_add);
+        assert_eq!(adds, Adds::No);
 
-        // Локальный адрес друга ведёт в его клиент.
-        let mut tcp = TcpStream::connect((Ipv4Addr::new(127, 77, 0, SLOT), FIRST_PORT))
-            .await
+        // Раздачу, которую друг не ускоряет, он и не покажет.
+        let pick = |on: bool, hash: &str| {
+            sa.update(|s| {
+                (s.only_chosen, s.chosen) = (on, BTreeSet::from([hash.to_string()]));
+                Ok(())
+            })
             .unwrap();
+            na.apply_choice().unwrap();
+        };
+        for (on, hash, seen) in [(true, OTHER, 0), (true, HASH, 1), (false, OTHER, 1)] {
+            pick(on, hash);
+            assert_eq!(nb.ask_sync(&conn, &mine).await.unwrap().0.len(), seen);
+            assert_eq!(na.client_status(), Ok((1, seen)));
+        }
+
+        // Локальный адрес друга ведёт в его клиент. Номер отдельный от соседних тестов.
+        let traffic = Arc::default();
+        let addr = (Ipv4Addr::new(127, 77, 0, 77), door_port(77, HASH));
+        let door = Door::open(&conn, addr.into(), &traffic).await.unwrap();
+        let addr = door.addr;
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(b"ping").await.unwrap();
         let mut buf = [0; 4];
         timeout(STEP_TIMEOUT, tcp.read_exact(&mut buf))
@@ -1165,5 +1340,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf, b"ping");
+
+        // Раздачу перестали ускорять: обрываются и новые, и уже открытые соединения.
+        drop(door);
+        let end = timeout(STEP_TIMEOUT, tcp.read(&mut buf)).await.unwrap();
+        assert!(!matches!(end, Ok(n) if n > 0));
+        assert!(TcpStream::connect(addr).await.is_err());
+        assert_eq!(traffic.tunnels.load(Ordering::Relaxed), 0);
     }
 }

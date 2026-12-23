@@ -14,9 +14,9 @@ use tauri::{
 };
 use tauri_plugin_autostart::ManagerExt;
 use torrentspeedy::{
-    client::{LocalTorrent, parse_hash},
+    client::parse_hash,
     deploy::{self, HostKey, Server},
-    engine::{Engine, Found, QbStep, View, data_dir},
+    engine::{Engine, Found, QbStep, TorrentView, View, data_dir},
     log,
     relay::NetOptions,
     say,
@@ -149,8 +149,18 @@ async fn install_server(
 }
 
 #[tauri::command]
-async fn unfinished(app: App<'_>) -> Answer<Vec<LocalTorrent>> {
-    app.unfinished().await.map_err(text)
+async fn torrents(app: App<'_>) -> Answer<Vec<TorrentView>> {
+    app.torrents().await.map_err(text)
+}
+
+#[tauri::command(async)]
+fn only_chosen(app: App, on: bool) -> Answer<()> {
+    app.set_only_chosen(on).map_err(text)
+}
+
+#[tauri::command(async)]
+fn choose_torrent(app: App, hash: String, on: bool) -> Answer<()> {
+    app.choose_torrent(&hash, on).map_err(text)
 }
 
 #[tauri::command]
@@ -331,7 +341,9 @@ fn main() {
             ssh_keys,
             server_key,
             install_server,
-            unfinished,
+            torrents,
+            only_chosen,
+            choose_torrent,
             load_through,
             unload,
             set_access,
