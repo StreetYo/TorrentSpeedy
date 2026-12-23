@@ -14,8 +14,9 @@ use tokio::task::JoinHandle;
 
 use crate::{
     client::{NotRunning, Qbittorrent, TorrentClient, WrongPassword, save_password},
+    deploy,
     net::{FriendStatus, Node, RelayState},
-    relay::{self, NetOptions},
+    relay::{self, NetOptions, Relay},
     say,
     setup::{QbHome, utorrent_dir},
     state::{ClientConfig, DEFAULT_NAME, InviteCode, State, Store, clean_name, now},
@@ -31,6 +32,7 @@ pub struct Engine {
     running: Mutex<Option<Running>>,
     /// Включение, выключение и перезапуск идут строго по очереди.
     switch: tokio::sync::Mutex<()>,
+    installing_server: tokio::sync::Mutex<()>,
     error: Mutex<Option<String>>,
     launched: Mutex<Option<Instant>>,
 }
@@ -48,7 +50,9 @@ pub struct View {
     error: Option<String>,
     client: Option<ClientView>,
     friends: Vec<FriendView>,
-    relay: Option<RelayView>,
+    /// Свои серверы, по имени.
+    servers: Vec<String>,
+    server_state: RelayState,
     notices: Vec<String>,
 }
 
@@ -69,12 +73,6 @@ struct FriendView {
     pending: bool,
     #[serde(flatten)]
     status: FriendStatus,
-}
-
-#[derive(Serialize)]
-struct RelayView {
-    host: String,
-    state: RelayState,
 }
 
 #[derive(Serialize)]
@@ -104,6 +102,7 @@ impl Engine {
             opts,
             running: Mutex::default(),
             switch: Default::default(),
+            installing_server: Default::default(),
             error: Mutex::default(),
             launched: Mutex::default(),
         })
@@ -223,6 +222,89 @@ impl Engine {
         Ok(())
     }
 
+    /// Код от друга: приглашение или сервер. Возвращает имя сервера, если это был он.
+    pub async fn enter_code(&self, text: &str) -> Result<Option<String>> {
+        ensure!(
+            relay::is_code(text) || InviteCode::is_code(text),
+            "это не код от друга, он начинается с TS2- или TSR1-"
+        );
+        if relay::is_code(text) {
+            return self.add_server(text).await.map(Some);
+        }
+        self.join(text, None).await.map(|()| None)
+    }
+
+    pub async fn add_server(&self, code: &str) -> Result<String> {
+        let relay = Relay::decode(code)?;
+        let host = relay.host();
+        self.save_server(relay).await?;
+        Ok(host)
+    }
+
+    async fn save_server(&self, relay: Relay) -> Result<()> {
+        let changed = self.store.update(|s| {
+            let changed = !s.relays.contains(&relay);
+            s.add_relay(relay);
+            Ok(changed)
+        })?;
+        if changed {
+            self.restart().await?;
+        }
+        Ok(())
+    }
+
+    fn server(&self, host: &str) -> Result<Relay> {
+        let relays = self.store.load()?.relays;
+        let found = relays.into_iter().find(|r| r.host() == host);
+        found.context("такого сервера нет")
+    }
+
+    pub fn is_installing_server(&self) -> bool {
+        self.installing_server.try_lock().is_err()
+    }
+
+    pub fn server_code(&self, host: &str) -> Result<String> {
+        Ok(self.server(host)?.encode())
+    }
+
+    pub async fn check_server(&self, host: &str) -> Result<()> {
+        relay::check(&self.server(host)?).await
+    }
+
+    /// Только забывает сервер, на самом сервере ничего не меняется.
+    pub async fn remove_server(&self, host: &str) -> Result<()> {
+        self.server(host)?;
+        self.store.update(|s| {
+            s.relays.retain(|r| r.host() != host);
+            Ok(())
+        })?;
+        self.restart().await
+    }
+
+    /// Ставит relay на сервер пользователя. Доступ к серверу нигде не сохраняется.
+    pub async fn install_server(
+        &self,
+        server: &deploy::Server,
+        fingerprint: &str,
+        host: &str,
+        email: &str,
+        progress: impl Fn(&str),
+    ) -> Result<String> {
+        let _busy = self.installing_server.lock().await;
+        let known = self.server(&host.trim().to_ascii_lowercase()).ok();
+        let relay =
+            deploy::install(server, fingerprint, host, email.trim(), known, &progress).await?;
+        progress("Проверяю связь с этого компьютера...");
+        relay::check(&relay).await.context(
+            "сервер установлен, но отсюда недоступен. Проверьте, что в панели хостера \
+             открыты порты 443/tcp и 7842/udp, и попробуйте ещё раз",
+        )?;
+        let host = relay.host();
+        say!("{host}: сервер установлен.");
+        self.save_server(relay).await?;
+        Ok(host)
+    }
+
     pub fn remove_friend(&self, who: &str) -> Result<String> {
         let removed = self.store.update(|s| Ok(s.remove_friend(who)))?;
         Ok(removed.context("такого друга нет")?.name)
@@ -332,6 +414,29 @@ impl Engine {
         Ok(())
     }
 
+    pub fn is_running(&self) -> bool {
+        self.node().is_some()
+    }
+
+    /// Сколько байт прошло через соединения с друзьями с момента включения.
+    pub fn traffic(&self) -> u64 {
+        let friends = self.store.load().map(|s| s.friends).unwrap_or_default();
+        let Some(node) = self.node() else { return 0 };
+        let status = friends.iter().map(|f| node.friend_status(f.id));
+        status.map(|s| s.down + s.up).sum()
+    }
+
+    /// Возвращает, ставить ли новые версии самостоятельно. `on` меняет настройку.
+    pub fn auto_update(&self, on: Option<bool>) -> Result<bool> {
+        if let Some(on) = on {
+            self.store.update(|s| {
+                s.manual_update = !on;
+                Ok(())
+            })?;
+        }
+        Ok(!self.store.load()?.manual_update)
+    }
+
     pub fn view(&self) -> Result<View> {
         let State {
             name,
@@ -372,10 +477,8 @@ impl Engine {
                         .unwrap_or_default(),
                 })
                 .collect(),
-            relay: relays.last().map(|r| RelayView {
-                host: r.host(),
-                state: node.as_ref().map(|n| n.relay_state()).unwrap_or_default(),
-            }),
+            servers: relays.iter().map(Relay::host).collect(),
+            server_state: node.as_ref().map(|n| n.relay_state()).unwrap_or_default(),
             notices: node.map(|n| n.take_notices()).unwrap_or_default(),
         })
     }

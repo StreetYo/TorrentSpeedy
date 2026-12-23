@@ -1,24 +1,33 @@
 // Без этого вместе с окном открывалась бы консоль.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod update;
+
 use std::sync::Arc;
 
+use serde::Serialize;
 use tauri::{
     AppHandle, Manager, State, WindowEvent,
+    ipc::Channel,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
 use tauri_plugin_autostart::ManagerExt;
 use torrentspeedy::{
     client::parse_hash,
+    deploy::{self, HostKey, Server},
     engine::{Engine, Found, QbStep, View, data_dir},
     log,
     relay::NetOptions,
+    say,
     state::{ClientConfig, Store},
 };
+use update::{UpdateView, Updates};
 
 /// С этим ключом программу запускает Windows при входе: окно сразу не показываем.
 const HIDDEN: &str = "--hidden";
+/// После обновления по кнопке окно нужно вернуть, даже если Windows запускала программу скрытой.
+const SHOW: &str = "--show";
 const INVITE_MINUTES: u64 = 60;
 
 type App<'a> = State<'a, Arc<Engine>>;
@@ -29,8 +38,39 @@ fn text(e: anyhow::Error) -> String {
 }
 
 #[tauri::command(async)]
-fn status(app: App) -> Answer<View> {
-    app.view().map_err(text)
+fn status(handle: AppHandle, app: App, updates: State<Updates>) -> Answer<Status> {
+    let view = app.view().map_err(text)?;
+    let update = updates.view(&handle);
+    Ok(Status { view, update })
+}
+
+#[derive(Serialize)]
+struct Status {
+    #[serde(flatten)]
+    view: View,
+    update: UpdateView,
+}
+
+#[tauri::command]
+async fn check_update(handle: AppHandle) -> Answer<Option<String>> {
+    update::check(&handle).await.map_err(|e| {
+        say!("{e:#}");
+        "не проверить обновления, попробуйте позже".into()
+    })
+}
+
+#[tauri::command]
+async fn install_update(handle: AppHandle) -> Answer<()> {
+    update::install(&handle, SHOW).await.map_err(|e| {
+        say!("{e:#}");
+        "не обновить программу, попробуйте позже".into()
+    })
+}
+
+/// Возвращает, ставить ли новые версии самостоятельно. `on` меняет настройку.
+#[tauri::command(async)]
+fn auto_update(app: App, on: Option<bool>) -> Answer<bool> {
+    app.auto_update(on).map_err(text)
 }
 
 #[tauri::command]
@@ -57,9 +97,54 @@ async fn invite(app: App<'_>) -> Answer<String> {
 }
 
 #[tauri::command]
-async fn join(app: App<'_>, code: String) -> Answer<()> {
-    app.join(&code, None).await.map_err(text)?;
-    app.set_enabled(true).await.map_err(text)
+async fn enter_code(app: App<'_>, code: String) -> Answer<Option<String>> {
+    let server = app.enter_code(&code).await.map_err(text)?;
+    if server.is_none() {
+        app.set_enabled(true).await.map_err(text)?;
+    }
+    Ok(server)
+}
+
+#[tauri::command(async)]
+fn server_code(app: App, host: String) -> Answer<String> {
+    app.server_code(&host).map_err(text)
+}
+
+#[tauri::command]
+async fn check_server(app: App<'_>, host: String) -> Answer<()> {
+    app.check_server(&host).await.map_err(text)
+}
+
+#[tauri::command]
+async fn remove_server(app: App<'_>, host: String) -> Answer<()> {
+    app.remove_server(&host).await.map_err(text)
+}
+
+#[tauri::command(async)]
+fn ssh_keys() -> Vec<std::path::PathBuf> {
+    deploy::find_keys()
+}
+
+#[tauri::command]
+async fn server_key(address: String, port: u16) -> Answer<HostKey> {
+    deploy::host_key(&address, port).await.map_err(text)
+}
+
+#[tauri::command]
+async fn install_server(
+    app: App<'_>,
+    server: Server,
+    fingerprint: String,
+    host: String,
+    email: String,
+    progress: Channel<String>,
+) -> Answer<String> {
+    let progress = |line: &str| {
+        let _ = progress.send(line.into());
+    };
+    app.install_server(&server, &fingerprint, &host, &email, progress)
+        .await
+        .map_err(text)
 }
 
 #[tauri::command(async)]
@@ -152,6 +237,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         tauri::async_runtime::spawn(async move { engine.start().await });
     }
     app.manage(engine);
+    app.manage(Updates::default());
+    // Сборку разработчика не заменяем выпущенной версией.
+    if !cfg!(debug_assertions) {
+        tauri::async_runtime::spawn(update::watch(app.handle().clone()));
+    }
 
     let open = MenuItem::with_id(app, "open", "Открыть", true, None::<&str>)?;
     let exit = MenuItem::with_id(app, "quit", "Выйти", true, None::<&str>)?;
@@ -177,7 +267,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         })
         .build(app)?;
 
-    if !std::env::args().any(|a| a == HIDDEN) {
+    // Обновление дописывает свой ключ в конец, поэтому важен последний.
+    let start = std::env::args().rfind(|a| a == HIDDEN || a == SHOW);
+    if start.is_none_or(|a| a == SHOW) {
         show(app.handle());
     }
     Ok(())
@@ -196,6 +288,7 @@ fn main() {
             Default::default(),
             Some(vec![HIDDEN]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(setup)
         .on_window_event(|window, event| {
             // Закрытое окно не выключает ускорение: программа остаётся в трее.
@@ -210,7 +303,13 @@ fn main() {
             set_name,
             suggested_name,
             invite,
-            join,
+            enter_code,
+            server_code,
+            check_server,
+            remove_server,
+            ssh_keys,
+            server_key,
+            install_server,
             rename_friend,
             remove_friend,
             find_clients,
@@ -218,6 +317,9 @@ fn main() {
             use_utorrent,
             use_manual,
             autostart,
+            check_update,
+            install_update,
+            auto_update,
             report
         ])
         .run(tauri::generate_context!())

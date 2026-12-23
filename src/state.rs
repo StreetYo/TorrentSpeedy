@@ -98,6 +98,9 @@ pub struct State {
     invites: Vec<Invite>,
     #[serde(default)]
     pub relays: Vec<Relay>,
+    /// Не ставить новые версии без спроса.
+    #[serde(default)]
+    pub manual_update: bool,
 }
 
 impl State {
@@ -249,6 +252,10 @@ pub struct InviteCode {
 }
 
 impl InviteCode {
+    pub fn is_code(text: &str) -> bool {
+        text.to_ascii_uppercase().contains(INVITE_PREFIX)
+    }
+
     pub fn encode(&self) -> String {
         let mut b = Vec::with_capacity(INVITE_HEAD);
         b.extend_from_slice(self.id.as_bytes());

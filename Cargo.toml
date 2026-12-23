@@ -2,7 +2,7 @@
 members = ["app"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 
@@ -29,6 +29,7 @@ iroh = "1.7"
 keyring = { version = "3.6.3", features = ["windows-native"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "form", "cookies"] }
 ring = "0.17.14"
+russh = { version = "0.66", default-features = false, features = ["ring", "key-rsa", "key-ecdsa", "kex-ecdh", "cipher-aes-ctr", "cipher-aes-gcm", "key-encryption"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "signal", "sync"] }

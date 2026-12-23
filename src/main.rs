@@ -175,7 +175,7 @@ async fn main() -> Result<()> {
         Command::Remove { friend } => {
             println!("Удалён: {}", engine.remove_friend(&friend)?);
         }
-        Command::Relay(cmd) => relay_command(&store, cmd).await?,
+        Command::Relay(cmd) => relay_command(&engine, cmd).await?,
         Command::Run { name, .. } => {
             if let Some(name) = name {
                 engine.set_name(&name)?;
@@ -189,13 +189,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn relay_command(store: &Store, cmd: RelayCommand) -> Result<()> {
-    let save = |relay: &Relay| {
-        store.update(|s| {
-            s.add_relay(relay.clone());
-            Ok(())
-        })
-    };
+async fn relay_command(engine: &Engine, cmd: RelayCommand) -> Result<()> {
+    let store = &engine.store;
     match cmd {
         RelayCommand::Create { host, email, out } => {
             // Повторный запуск сохраняет токен, чтобы коды у друзей не перестали работать.
@@ -210,19 +205,18 @@ async fn relay_command(store: &Store, cmd: RelayCommand) -> Result<()> {
             }
             std::fs::write(&out, relay.setup_script(&email)?)
                 .with_context(|| format!("не записать {}", out.display()))?;
-            save(&relay)?;
+            store.update(|s| {
+                s.add_relay(relay.clone());
+                Ok(())
+            })?;
             println!("Файл установки: {}. В нём секретный токен.", out.display());
             println!("Скопируйте его на сервер и запустите: sudo bash relay-setup.sh");
             println!("Потом проверьте: torrentspeedy-cli relay check\n\nКод для друзей:");
             println!("{}", relay.encode());
         }
         RelayCommand::Add { code } => {
-            let relay = Relay::decode(&code)?;
-            save(&relay)?;
-            println!(
-                "Добавлен {}. Если программа запущена, перезапустите её.",
-                relay.url
-            );
+            println!("Добавлен {}.", engine.add_server(&code).await?);
+            println!("Если программа запущена, перезапустите её.");
         }
         RelayCommand::List => {
             let relays = store.load()?.relays;
@@ -232,20 +226,12 @@ async fn relay_command(store: &Store, cmd: RelayCommand) -> Result<()> {
             relays.iter().for_each(|r| println!("{}", r.url));
         }
         RelayCommand::Code { host } => {
-            let relays = store.load()?.relays;
-            let relay = relays
-                .iter()
-                .find(|r| host.as_ref().is_none_or(|h| r.host() == *h))
-                .context("такого сервера нет")?;
-            println!("{}", relay.encode());
+            let first = || Some(store.load().ok()?.relays.first()?.host());
+            let host = host.or_else(first).context("своих серверов нет")?;
+            println!("{}", engine.server_code(&host)?);
         }
         RelayCommand::Remove { host } => {
-            store.update(|s| {
-                let before = s.relays.len();
-                s.relays.retain(|r| r.host() != host);
-                ensure!(s.relays.len() < before, "такого сервера нет");
-                Ok(())
-            })?;
+            engine.remove_server(&host).await?;
             println!("Удалён. Если программа запущена, перезапустите её.");
         }
         RelayCommand::Check => {

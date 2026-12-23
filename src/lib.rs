@@ -1,6 +1,7 @@
 //! Ядро TorrentSpeedy: соединяет торрент-клиенты друзей, даже если оба за NAT.
 
 pub mod client;
+pub mod deploy;
 pub mod engine;
 pub mod log;
 pub mod net;

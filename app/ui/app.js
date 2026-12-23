@@ -19,7 +19,7 @@ let busy = false; // пока переключатель работает, оп�
 
 function show(name) {
   screen = name;
-  for (const id of ["setup", "qb", "home"]) $(id).hidden = id !== name;
+  for (const id of ["setup", "qb", "home", "servers", "install"]) $(id).hidden = id !== name;
 }
 
 let toastTimer;
@@ -120,7 +120,8 @@ function drawClient(c, running) {
 }
 
 function drawHome() {
-  const { running, friends, error, relay } = view;
+  const { running, friends, error } = view;
+  drawUpdate();
   if (!busy) {
     document.body.classList.toggle("on", running);
     $("switch").setAttribute("aria-checked", running);
@@ -134,13 +135,15 @@ function drawHome() {
   drawClient(view.client, running);
   drawFriends(friends);
   const states = {
-    connecting: running ? "подключаюсь" : "",
+    connecting: "подключаюсь",
     own: "работает",
     fallback: "не отвечает, пока работают общие",
-    denied: "не пускает, попросите у друга новый код",
+    denied: "не пускает, попросите новый код",
   };
-  const state = relay && states[relay.state];
-  $("server").textContent = relay ? `Сервер ${relay.host}${state ? `: ${state}` : ""}` : "";
+  const { servers } = view;
+  const name = servers.length > 1 ? `Свои серверы (${servers.length})` : `Сервер ${servers[0]}`;
+  $("open-servers").textContent = !servers.length ? "Серверы: общие"
+    : running ? `${name}: ${states[view.server_state]}` : name;
 }
 
 async function refresh() {
@@ -154,6 +157,16 @@ async function refresh() {
   if (!screen) view.client ? show("home") : await openSetup();
   if (screen === "home") drawHome();
 }
+
+function drawUpdate() {
+  const { available, progress } = view.update;
+  const going = progress !== null;
+  $("update").hidden = !available && !going;
+  $("update-go").hidden = going;
+  $("update-text").textContent = !going ? `Вышла версия ${available}`
+    : progress < 100 ? `Скачиваю обновление: ${progress}%` : "Устанавливаю, программа сейчас перезапустится";
+}
+$("update-go").onclick = (e) => run(e.currentTarget, null, () => invoke("install_update"));
 
 $("switch").onclick = async () => {
   const on = !view.running;
@@ -303,15 +316,17 @@ $("invite-copy").onclick = (e) => run(e.currentTarget, "invite-error", async () 
   $("invite").close();
 });
 
-$("open-join").onclick = () => {
+$("open-join").onclick = $("server-add").onclick = () => {
   $("join-code").value = "";
   $("join-error").textContent = "";
   $("join").showModal();
 };
 $("join-form").onsubmit = (e) => run(submitter(e), "join-error", async () => {
-  await invoke("join", { code: $("join-code").value });
+  const server = await invoke("enter_code", { code: $("join-code").value });
   $("join").close();
+  if (server) toast(`Сервер ${server} добавлен`);
   await refresh();
+  if (screen === "servers") drawServers();
 });
 
 let opened = null;
@@ -339,19 +354,156 @@ $("friend-remove").onclick = (e) => {
   });
 };
 
+// ---- серверы ----
+
+const { Channel } = window.__TAURI__.core;
+
+function openServers() {
+  show("servers");
+  drawServers();
+}
+$("open-servers").onclick = openServers;
+$("servers-back").onclick = () => (show("home"), drawHome());
+
+/** Проверяет каждый сервер отдельно: недоступный не задерживает остальные. */
+function drawServers() {
+  $("server-list").replaceChildren(...view.servers.map((host) => {
+    const row = $("row").content.firstElementChild.cloneNode(true);
+    const set = (state, text) => {
+      row.querySelector(".dot").className = `dot ${state}`;
+      row.querySelector("small").textContent = text;
+    };
+    row.querySelector("b").textContent = host;
+    row.querySelector("button").onclick = () => openServer(host);
+    set("wait", "Проверяю…");
+    invoke("check_server", { host }).then(() => set("ok", "Работает"), (e) => set("bad", capital(String(e))));
+    return row;
+  }));
+}
+
+let server = "";
+function openServer(host) {
+  server = host;
+  $("server-name").textContent = host;
+  $("server-error").textContent = "";
+  $("server-remove").textContent = "Удалить";
+  $("server-copy").hidden = false;
+  $("server").showModal();
+}
+const copyServer = async (host) => copy(await invoke("server_code", { host }), "Код сервера скопирован");
+$("server-copy").onclick = (e) => run(e.currentTarget, "server-error", async () => {
+  await copyServer(server);
+  $("server").close();
+});
+$("server-remove").onclick = (e) => {
+  const button = e.currentTarget;
+  if (button.textContent === "Удалить") {
+    button.textContent = "Точно удалить?";
+    $("server-copy").hidden = true;
+    $("server-error").textContent = "Друзья, с которыми вы связаны через него, могут отключиться. На самом VPS ничего не изменится";
+    return;
+  }
+  run(button, "server-error", async () => {
+    await invoke("remove_server", { host: server });
+    $("server").close();
+    await refresh();
+    drawServers();
+  });
+};
+
+function installPart(name) {
+  for (const id of ["install-form", "install-confirm", "install-progress", "install-done"]) $(id).hidden = id !== name;
+}
+const byKey = () => $("install-form").elements.auth.value === "key";
+function drawAuth() {
+  $("ssh-key-field").hidden = !byKey();
+  $("ssh-key").required = byKey();
+  $("ssh-password").required = !byKey();
+  $("ssh-password-label").textContent = byKey() ? "Пароль ключа, если он есть" : "Пароль";
+}
+$("install-form").onchange = drawAuth;
+
+$("server-install").onclick = (e) => run(e.currentTarget, null, async () => {
+  const keys = await invoke("ssh_keys");
+  $("ssh-keys").replaceChildren(...keys.map((k) => new Option("", k)));
+  $("ssh-key").value ||= keys[0] ?? "";
+  $("install-error").textContent = "";
+  drawAuth();
+  installPart("install-form");
+  show("install");
+});
+$("install-back").onclick = () => (forgetPassword(), openServers());
+$("install-cancel").onclick = () => installPart("install-form");
+$("install-finish").onclick = openServers;
+
+function forgetPassword() {
+  $("ssh-password").value = "";
+}
+
+let fingerprint = "";
+$("install-form").onsubmit = (e) => run(submitter(e), "install-error", async () => {
+  const key = await invoke("server_key", { address: $("ssh-address").value, port: Number($("ssh-port").value) });
+  fingerprint = key.fingerprint;
+  $("install-fingerprint").textContent = fingerprint;
+  $("install-fingerprint-note").textContent = key.known
+    ? "Сервер знакомый: его ключ уже записан на этом компьютере."
+    : "С этого компьютера на этот сервер ещё не заходили. Отпечаток его ключа:";
+  $("install-fingerprint").hidden = key.known;
+  $("install-fingerprint").nextElementSibling.hidden = key.known;
+  installPart("install-confirm");
+});
+
+$("install-go").onclick = (e) => run(e.currentTarget, "install-error", async () => {
+  const password = $("ssh-password").value;
+  const auth = byKey()
+    ? { kind: "key", path: $("ssh-key").value.trim(), passphrase: password }
+    : { kind: "password", password };
+  const progress = new Channel();
+  progress.onmessage = (line) => { if (line) $("install-step").textContent = line; };
+  $("install-step").textContent = "Подключаюсь к серверу...";
+  installPart("install-progress");
+  try {
+    server = await invoke("install_server", {
+      server: { address: $("ssh-address").value, port: Number($("ssh-port").value), user: $("ssh-user").value, auth },
+      fingerprint, host: $("ssh-host").value, email: $("ssh-email").value, progress,
+    });
+  } catch (error) {
+    installPart("install-form");
+    throw error;
+  }
+  forgetPassword();
+  $("install-host").textContent = server;
+  installPart("install-done");
+  await refresh();
+}).then(() => $("install-error").scrollIntoView({ block: "nearest" }));
+$("install-copy").onclick = (e) => run(e.currentTarget, null, () => copyServer(server));
+
 // ---- настройки ----
 
 $("open-settings").onclick = (e) => run(e.currentTarget, null, async () => {
   $("settings-name").value = view.name;
   $("settings-error").textContent = "";
   $("settings-auto").checked = await invoke("autostart", { on: null });
+  $("settings-update").checked = await invoke("auto_update", { on: null });
+  $("settings-version").textContent = `Версия ${view.update.current}`;
   $("settings").showModal();
 });
 $("settings-form").onsubmit = (e) => run(submitter(e), "settings-error", async () => {
   await invoke("set_name", { name: $("settings-name").value });
   const on = $("settings-auto").checked;
   if (on !== (await invoke("autostart", { on: null }))) await invoke("autostart", { on });
+  await invoke("auto_update", { on: $("settings-update").checked });
   $("settings").close();
+  await refresh();
+});
+$("settings-check").onclick = (e) => run(e.currentTarget, "settings-error", async () => {
+  const found = await invoke("check_update");
+  if (!found) {
+    $("settings-version").textContent = `Версия ${view.update.current}, последняя`;
+    return;
+  }
+  $("settings").close();
+  show("home");
   await refresh();
 });
 $("settings-report").onclick = (e) => run(e.currentTarget, "settings-error", async () => {

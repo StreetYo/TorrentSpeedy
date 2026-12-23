@@ -33,9 +33,14 @@ pub struct Relay {
     pub token: String,
 }
 
+pub fn is_code(text: &str) -> bool {
+    text.to_ascii_uppercase().contains(CODE_PREFIX)
+}
+
 impl Relay {
     /// Новый сервер со случайным токеном.
     pub fn create(host: &str) -> Result<Self> {
+        let host = host.trim();
         let mut token = [0u8; 20];
         getrandom::fill(&mut token).map_err(|e| anyhow::anyhow!("нет случайных чисел: {e}"))?;
         let url = relay_url(&format!("https://{host}/"))?;

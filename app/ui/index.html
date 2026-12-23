@@ -71,6 +71,10 @@
 </main>
 
 <main id="home" hidden>
+  <section id="update" hidden>
+    <p id="update-text" role="status"></p>
+    <button class="primary" id="update-go">Обновить</button>
+  </section>
   <section id="hero">
     <div>
       <h1 id="hero-title"></h1>
@@ -97,10 +101,96 @@
   </div>
 
   <footer>
-    <span id="server"></span>
+    <button class="plain" id="open-servers"></button>
     <button class="plain" id="open-settings">Настройки</button>
   </footer>
 </main>
+
+<main id="servers" hidden>
+  <h1>Серверы</h1>
+  <p class="note">Когда соединиться напрямую не получается, обмен идёт через сервер. Без своего работают общие, они медленные.</p>
+  <ul id="server-list"></ul>
+  <div class="buttons stretch">
+    <button class="secondary" id="server-add">Добавить по коду</button>
+    <button class="primary" id="server-install">Установить свой</button>
+  </div>
+  <div class="buttons"><button class="plain" id="servers-back">Назад</button></div>
+</main>
+
+<main id="install" hidden>
+  <h1>Свой сервер</h1>
+  <form id="install-form">
+    <p class="note">Подойдёт любой VPS с Ubuntu или Debian. Хватит самого дешёвого, важен запас трафика.</p>
+    <div class="pair">
+      <label class="field"><span>IP-адрес сервера</span><input id="ssh-address" autocomplete="off" spellcheck="false" required></label>
+      <label class="field small"><span>Порт SSH</span><input id="ssh-port" type="number" min="1" max="65535" value="22" required></label>
+    </div>
+    <label class="field"><span>Пользователь</span><input id="ssh-user" value="root" autocomplete="off" spellcheck="false" required></label>
+    <fieldset class="row">
+      <legend>Вход на сервер</legend>
+      <label class="check"><input type="radio" name="auth" value="password" checked><span>По паролю</span></label>
+      <label class="check"><input type="radio" name="auth" value="key"><span>По ключу</span></label>
+    </fieldset>
+    <label class="field" id="ssh-key-field" hidden>
+      <span>Файл закрытого ключа</span>
+      <input id="ssh-key" list="ssh-keys" autocomplete="off" spellcheck="false">
+      <datalist id="ssh-keys"></datalist>
+    </label>
+    <label class="field">
+      <span id="ssh-password-label">Пароль</span>
+      <input id="ssh-password" type="password" autocomplete="off">
+      <small>Нужен только на время установки, программа его не сохраняет.</small>
+    </label>
+    <label class="field">
+      <span>Домен</span>
+      <input id="ssh-host" placeholder="myserver.duckdns.org" autocomplete="off" spellcheck="false" required>
+      <small>Он должен указывать на этот сервер. Бесплатный можно взять на duckdns.org.</small>
+    </label>
+    <label class="field">
+      <span>Почта</span>
+      <input id="ssh-email" type="email" autocomplete="off" required>
+      <small>Её требует Let's Encrypt, который выдаёт сертификат.</small>
+    </label>
+    <p class="error" id="install-error" role="alert"></p>
+    <div class="buttons">
+      <button type="button" class="plain" id="install-back">Назад</button>
+      <button class="primary">Подключиться</button>
+    </div>
+  </form>
+  <div id="install-confirm" hidden>
+    <p id="install-fingerprint-note">С этого компьютера на этот сервер ещё не заходили. Отпечаток его ключа:</p>
+    <p class="code" id="install-fingerprint"></p>
+    <p class="note">Если хостер показывает отпечаток в своей панели, сверьте их. Они должны совпасть.</p>
+    <p>Программа поставит Docker, если его нет, откроет порты 443 и 7842 и запустит один контейнер. Остальное на сервере не изменится.</p>
+    <div class="buttons">
+      <button class="plain" id="install-cancel">Отмена</button>
+      <button class="primary" id="install-go">Установить</button>
+    </div>
+  </div>
+  <div id="install-progress" hidden>
+    <div class="wait"><span class="spinner"></span><p id="install-step" role="status"></p></div>
+    <p class="note">Обычно занимает от одной до пяти минут. Не закрывайте программу.</p>
+  </div>
+  <div id="install-done" hidden>
+    <p><b id="install-host"></b> работает и проверен с этого компьютера.</p>
+    <p>Новым друзьям доступ к серверу придёт вместе с приглашением. Тем, кого вы добавили раньше, отправьте код сервера: его вставляют через «Ввести код».</p>
+    <div class="buttons">
+      <button class="secondary" id="install-copy">Скопировать код сервера</button>
+      <button class="primary" id="install-finish">Готово</button>
+    </div>
+  </div>
+</main>
+
+<dialog id="server">
+  <h2 id="server-name"></h2>
+  <p>Код даёт доступ к серверу. Отправляйте его только друзьям.</p>
+  <p class="error" id="server-error" role="alert"></p>
+  <div class="buttons">
+    <button class="danger" id="server-remove">Удалить</button>
+    <button class="plain" data-close>Закрыть</button>
+    <button class="primary" id="server-copy">Скопировать код</button>
+  </div>
+</dialog>
 
 <dialog id="invite">
   <h2>Приглашение</h2>
@@ -117,11 +207,12 @@
 <dialog id="join">
   <form id="join-form">
     <h2>Код от друга</h2>
-    <textarea id="join-code" rows="6" spellcheck="false" placeholder="TS2-…" aria-label="Код приглашения" required></textarea>
+    <p>Приглашение или код сервера. Можно вставить сообщение целиком.</p>
+    <textarea id="join-code" rows="6" spellcheck="false" aria-label="Код от друга" required></textarea>
     <p class="error" id="join-error" role="alert"></p>
     <div class="buttons">
       <button type="button" class="plain" data-close>Отмена</button>
-      <button class="primary">Подключиться</button>
+      <button class="primary">Добавить</button>
     </div>
   </form>
 </dialog>
@@ -143,6 +234,8 @@
     <h2>Настройки</h2>
     <label class="field"><span>Ваше имя</span><input id="settings-name" maxlength="32" autocomplete="off" required></label>
     <label class="check"><input type="checkbox" id="settings-auto"><span>Запускать вместе с Windows</span></label>
+    <label class="check"><input type="checkbox" id="settings-update"><span>Обновлять программу автоматически</span></label>
+    <div class="line-between"><span id="settings-version"></span><button type="button" class="plain" id="settings-check">Проверить обновления</button></div>
     <p class="note">Закрытое окно не выключает программу, она остаётся рядом с часами. Чтобы выйти совсем, нажмите там на значок правой кнопкой.</p>
     <button type="button" class="secondary" id="settings-report">Скопировать отчёт о работе</button>
     <p class="error" id="settings-error" role="alert"></p>
