@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{
-    Endpoint, EndpointId, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, TransportAddr,
     endpoint::{Connection, ConnectionError, RecvStream, SendStream, Side},
 };
 use tokio::{
@@ -87,6 +87,8 @@ struct Traffic {
     nobody_adds: AtomicBool,
     /// Друг удалил нас из своего списка.
     denied: AtomicBool,
+    /// Почему не вышло соединиться в прошлый раз.
+    failure: Mutex<String>,
 }
 
 #[derive(Debug, Default, Clone, Serialize)]
@@ -112,6 +114,8 @@ pub enum RelayState {
     /// Свой не отвечает, временно работают публичные.
     Fallback,
     Denied,
+    /// Общие серверы то и дело обрывают связь: так бывает у некоторых провайдеров.
+    Unstable,
 }
 
 /// Почему торрент-клиент недоступен.
@@ -342,9 +346,11 @@ impl Node {
         let secret = secret.try_into()?;
         let name = clean_name(&String::from_utf8_lossy(name));
 
+        // Уже друг: наш прошлый ответ не дошёл, подтверждаем ещё раз.
+        let friend = |s: &State| s.friend(id).is_some_and(|f| f.pending.is_none());
+        let known = friend(&self.store.load()?);
         let accepted = self.store.update(|s| {
-            // Уже друг: наш прошлый ответ не дошёл, подтверждаем ещё раз.
-            if s.friend(id).is_some_and(|f| f.pending.is_none()) {
+            if friend(s) {
                 return Ok(true);
             }
             if !s.redeem_invite(&secret, now()) {
@@ -353,6 +359,10 @@ impl Node {
             s.add_friend(id, &name, None)?;
             Ok(true)
         })?;
+        // Ответ может и не дойти, а друг уже в списке.
+        if accepted && !known {
+            self.notice(t!("Новый друг: {name}", name));
+        }
         send.write_all(&[accepted as u8]).await?;
         if accepted {
             send.write_all(self.my_name().as_bytes()).await?;
@@ -363,14 +373,13 @@ impl Node {
             accepted,
             t!("приглашение неверное, использованное или просроченное")
         );
-        self.notice(t!("Новый друг: {name}", name));
         Ok(())
     }
 
     /// Имя друга, если он принял. `None`: явно отказал. Ошибка: связи не было, можно повторить.
     async fn use_invite(&self, friend: &Friend) -> Result<Option<String>> {
         let secret = friend.pending.context(t!("нет приглашения"))?;
-        let conn = timeout(DIAL_TIMEOUT, self.endpoint.connect(friend.id, INVITE_ALPN)).await??;
+        let conn = self.connect(friend.id, INVITE_ALPN).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(&secret).await?;
         send.write_all(self.my_name().as_bytes()).await?;
@@ -393,8 +402,9 @@ impl Node {
                     for f in state.friends {
                         // Звонят обе стороны: после перезапуска друга не нужно ждать, пока
                         // вторая сторона заметит обрыв.
+                        // Приглашение подтверждаем, даже если друг дозвонился до нас первым.
                         if f.id != self.endpoint.id()
-                            && !self.sessions.lock().unwrap().contains_key(&f.id)
+                            && (f.pending.is_some() || self.connection(f.id).is_none())
                             && self.dialing.lock().unwrap().insert(f.id)
                         {
                             let node = self.clone();
@@ -411,6 +421,33 @@ impl Node {
                 Err(e) => say!(t!("Не прочитать список друзей: {e}", e = format!("{e:#}"))),
             }
             sleep(POLL).await;
+        }
+    }
+
+    /// Подсказываем свои серверы сразу: так друга можно найти и без общего поиска.
+    async fn connect(&self, id: EndpointId, alpn: &[u8]) -> Result<Connection> {
+        let relays = self.store.load()?.relays.into_iter();
+        let relays = relays.map(|r| TransportAddr::Relay(r.url));
+        let addr = EndpointAddr::from_parts(id, relays);
+        let conn = timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, alpn)).await;
+        Ok(conn.context(t!("нет ответа"))??)
+    }
+
+    /// Пишет в отчёт, почему друга нет в сети. Одну и ту же причину не повторяет.
+    fn not_connected(&self, friend: &Friend, why: &anyhow::Error) {
+        // Остальные строки: подробности о каждом способе поиска, в отчёте они лишние.
+        let why = format!("{why:#}");
+        let why = why.lines().next().unwrap_or_default().to_string();
+        let old = std::mem::replace(
+            &mut *self.traffic(friend.id).failure.lock().unwrap(),
+            why.clone(),
+        );
+        if old != why {
+            say!(t!(
+                "{name}: не соединиться: {e}",
+                name = friend.name,
+                e = why
+            ));
         }
     }
 
@@ -446,13 +483,16 @@ impl Node {
                     return;
                 }
                 // Друг пока не в сети, приглашение подождёт.
-                Err(_) => return,
+                Err(e) => return self.not_connected(&friend, &e),
+            }
+            if self.connection(friend.id).is_some() {
+                return;
             }
         }
-        // Друг не в сети: обычное дело, молча повторим позже.
-        let Ok(Ok(conn)) = timeout(DIAL_TIMEOUT, self.endpoint.connect(friend.id, PEER_ALPN)).await
-        else {
-            return;
+        // Друг не в сети: обычное дело, повторим позже.
+        let conn = match self.connect(friend.id, PEER_ALPN).await {
+            Ok(conn) => conn,
+            Err(e) => return self.not_connected(&friend, &e),
         };
         // Отказ приходит уже после соединения, поэтому сначала ждём первый ответ.
         let hello = timeout(STEP_TIMEOUT, self.ask_sync(&conn, &BTreeSet::new())).await;
@@ -500,6 +540,7 @@ impl Node {
             Some(old) => old.conn.close(CODE_REPLACED.into(), b"replaced"),
             None => say!(t!("{name}: на связи", name = friend.name)),
         }
+        self.traffic(friend.id).failure.lock().unwrap().clear();
         let reason = match self.serve(&conn, &friend).await {
             Ok(()) => t!("соединение закрыто").to_string(),
             Err(e) => format!("{e:#}"),
@@ -1317,6 +1358,31 @@ mod tests {
             .expect("друг без права остался на связи");
         assert!(ask(dial(&friend).await, Ask::List).await.is_err());
         assert!(st.load().unwrap().friend(owner.id()).is_some());
+    }
+
+    /// Ответ на приглашение потерялся, а друг тем временем дозвонился сам.
+    #[tokio::test]
+    async fn lost_answer_to_invite_is_asked_again() {
+        let lookup = MemoryLookup::new();
+        let (port, _) = echo().await;
+        let (a, b) = (endpoint(&lookup).await, endpoint(&lookup).await);
+        let (a_id, b_id, sa, sb) = (a.id(), b.id(), store(&a), store(&b));
+        sa.update(|s| s.add_friend(b_id, "b", None)).unwrap();
+        sb.update(|s| s.add_friend(a_id, "a", None)).unwrap();
+        let (_na, nb) = (node(a, &sa, port), node(b, &sb, port));
+        // `b` сам пока не звонит, поэтому связь открывает `a`.
+        nb.dialing.lock().unwrap().insert(a_id);
+        let online = async {
+            while nb.connection(a_id).is_none() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(Duration::from_secs(30), online).await.unwrap();
+        sb.update(|s| s.add_friend(a_id, "a", Some([7; INVITE_SECRET_LEN])))
+            .unwrap();
+        nb.dialing.lock().unwrap().remove(&a_id);
+        until(&sb, |s| s.friend(a_id).is_some_and(|f| f.pending.is_none())).await;
+        assert!(nb.connection(a_id).is_some(), "связь не прервалась");
     }
 
     #[tokio::test]

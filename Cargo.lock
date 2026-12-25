@@ -6177,7 +6177,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "torrentspeedy"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -6193,11 +6193,12 @@ dependencies = [
  "serde_json",
  "tokio",
  "windows-registry 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "torrentspeedy-app"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "serde",

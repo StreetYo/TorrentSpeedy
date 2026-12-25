@@ -97,7 +97,8 @@ fieldset { border: 0; margin: 0; padding: 0; display: flex; flex-direction: colu
 #manual { display: flex; flex-direction: column; gap: 14px; }
 .error { color: var(--bad); }
 .error:empty { display: none; }
-#update { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+.notice { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+.notice button { flex: none; }
 .line-between { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .pair { display: flex; gap: 10px; }
 .pair .field { flex: 1; min-width: 0; }

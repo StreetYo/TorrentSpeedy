@@ -10,7 +10,11 @@ use anyhow::{Context, Result, ensure};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use ring::pbkdf2;
 
-use crate::{state::ClientConfig, t};
+use crate::{
+    state::ClientConfig,
+    t,
+    utorrent::{is_utorrent, running_dir},
+};
 
 /// С этой версии формата (qBittorrent 5.3) настройки Web API лежат в своём разделе,
 /// а ключи на старом месте молча не действуют.
@@ -139,6 +143,9 @@ fn qb_exe() -> Option<PathBuf> {
 
 /// Папка µTorrent или BitTorrent: формат файлов у них общий.
 pub fn utorrent_dir() -> Option<PathBuf> {
+    if let Some(dir) = running_dir() {
+        return Some(dir);
+    }
     let base = PathBuf::from(std::env::var_os("APPDATA")?);
     ["uTorrent", "BitTorrent"]
         .map(|d| base.join(d))
@@ -152,10 +159,6 @@ pub fn utorrent_exe(dir: &Path) -> Option<PathBuf> {
         .map(|f| dir.join(f))
         .into_iter()
         .find(|p| p.is_file())
-}
-
-fn is_utorrent(dir: &Path) -> bool {
-    dir.join("settings.dat").exists() && dir.join("resume.dat").exists()
 }
 
 fn password_hash(password: &str, salt: &[u8]) -> String {

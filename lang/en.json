@@ -401,5 +401,12 @@
   "не установить Docker": "could not install Docker",
   "Docker установлен, но не запустился": "Docker was installed but did not start",
   "Открываю порты 443/tcp и 7842/udp в ufw...": "Opening ports 443/tcp and 7842/udp in ufw...",
-  "Скачиваю и запускаю relay...": "Downloading and starting the relay..."
+  "Скачиваю и запускаю relay...": "Downloading and starting the relay...",
+  "µTorrent не запущен": "µTorrent is not running",
+  "µTorrent открыт, но не принимает входящие соединения. Проверьте порт в его настройках": "µTorrent is open but does not accept incoming connections. Check the port in its settings",
+  "{name}: не соединиться: {e}": "{name}: could not connect: {e}",
+  "Сервер {host}: на связи": "Server {host}: online",
+  "Сервер {host}: связь оборвалась": "Server {host}: connection lost",
+  "Общие серверы здесь не работают, нужен VPN или свой сервер.": "Public servers do not work here, a VPN or your own server is needed.",
+  "Связь с общими серверами обрывается, поэтому друзья могут не появиться. Если интернет работает, поможет VPN или свой сервер.": "The connection to the public servers keeps dropping, so friends may not appear. If your internet works, a VPN or your own server will help."
 }

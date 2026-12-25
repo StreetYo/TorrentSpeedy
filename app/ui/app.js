@@ -49,7 +49,7 @@ function size(bytes) {
 }
 const perSecond = (bytes) => tr("{size}/с", { size: size(bytes) });
 
-const capital = (t) => (t.startsWith("qB") ? t : t.charAt(0).toUpperCase() + t.slice(1));
+const capital = (t) => (/^(qB|µT)/.test(t) ? t : t.charAt(0).toUpperCase() + t.slice(1));
 
 let view = null;
 let screen = "";
@@ -115,7 +115,7 @@ function speed(f, now) {
 }
 
 function friendText(f) {
-  if (f.pending) return ["wait", tr("Ждёт, пока друг будет в сети")];
+  if (f.pending && !f.online) return ["wait", tr("Ждёт, пока друг будет в сети")];
   if (!f.online && f.denied) return ["bad", tr("Удалил вас из друзей. Попросите новое приглашение")];
   if (!f.online) return ["", tr("Не в сети")];
   if (f.nobody_adds) return ["wait", tr("Есть общие раздачи, но обмен не начнётся: хотя бы одному из вас нужен qBittorrent")];
@@ -157,9 +157,11 @@ function loaderText(l) {
 }
 
 /** Пока клиент открывается, повторно запускать его не предлагаем. */
+const LAUNCH_LIMIT = 20_000;
 let launchedAt = -Infinity;
 function drawClient(c, running) {
-  const starting = c.can_launch && performance.now() - launchedAt < START_LIMIT;
+  if (!c.error) launchedAt = -Infinity;
+  const starting = performance.now() - launchedAt < LAUNCH_LIMIT;
   $("client-launch").hidden = !c.can_launch || starting;
   $("client-name").textContent = tr(CLIENTS[c.kind]);
   let state = "", text = tr("Проверю, когда включите");
@@ -198,6 +200,7 @@ function drawHome() {
   drawClient(view.client, running);
   $("choice-text").textContent = choiceText(view);
   drawFriends(view);
+  $("trouble").hidden = !running || view.server_state !== "unstable" || friends.some((f) => f.online);
   const states = {
     connecting: tr("подключаюсь"),
     own: tr("работает"),
@@ -437,7 +440,7 @@ function openServers() {
   show("servers");
   drawServers();
 }
-$("open-servers").onclick = openServers;
+$("open-servers").onclick = $("trouble-go").onclick = openServers;
 $("servers-back").onclick = () => (show("home"), drawHome());
 
 /** Проверяет каждый сервер отдельно: недоступный не задерживает остальные. */

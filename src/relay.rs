@@ -156,6 +156,10 @@ pub async fn bind_endpoint(key: SecretKey, relays: &[Relay], opts: NetOptions) -
             relays.iter().map(Relay::config),
         )));
     }
+    // На стенде так связь с relay идёт мимо VPN или обрывается, как у некоторых провайдеров.
+    if cfg!(debug_assertions) {
+        b = b.proxy_from_env();
+    }
     if opts.relay_only {
         b = b.clear_ip_transports();
     } else if let Some(ip) = opts.bind {
@@ -164,11 +168,64 @@ pub async fn bind_endpoint(key: SecretKey, relays: &[Relay], opts: NetOptions) -
     b.bind().await.context(t!("не открыть сетевой порт"))
 }
 
+/// Столько обрывов подряд уже не случайность.
+const DROPS: usize = 2;
+const DROPS_WITHIN: Duration = Duration::from_secs(180);
+
+/// Замечает, что связь с общими серверами постоянно рвётся, и пишет об обрывах в отчёт.
+/// Некоторые провайдеры замораживают соединение с ними после первых килобайт.
+async fn watch_public(node: &Node) {
+    let mut drops: Vec<Instant> = vec![];
+    let mut was: Option<RelayUrl> = None;
+    let mut since = Instant::now();
+    loop {
+        sleep(Duration::from_secs(1)).await;
+        let status = node.endpoint.home_relay_status().get();
+        let on = status.iter().find(|s| s.is_connected());
+        match (&was, on) {
+            (None, Some(s)) => {
+                since = Instant::now();
+                if drops.is_empty() {
+                    say!(t!("Сервер {host}: на связи", host = name(s.url())));
+                }
+                was = Some(s.url().clone());
+            }
+            (Some(url), None) => {
+                if drops.len() < DROPS {
+                    say!(t!("Сервер {host}: связь оборвалась", host = name(url)));
+                }
+                drops.push(Instant::now());
+                (was, since) = (None, Instant::now());
+            }
+            _ => {}
+        }
+        drops.retain(|t| t.elapsed() < DROPS_WITHIN);
+        let lost = was.is_none() && since.elapsed() > PATIENCE * 2;
+        let state = if lost || drops.len() >= DROPS {
+            RelayState::Unstable
+        } else {
+            RelayState::Connecting
+        };
+        if node.relay_state() != state {
+            node.set_relay_state(state);
+            if state == RelayState::Unstable {
+                say!(t!(
+                    "Общие серверы здесь не работают, нужен VPN или свой сервер."
+                ));
+            }
+        }
+    }
+}
+
+fn name(url: &RelayUrl) -> &str {
+    url.host_str().unwrap_or_default().trim_end_matches('.')
+}
+
 /// Следит за своими relay. Пока они недоступны, работают публичные.
 pub async fn guard(node: &Node, relays: &[Relay]) {
     let endpoint = &node.endpoint;
     if relays.is_empty() {
-        return std::future::pending().await;
+        return watch_public(node).await;
     }
     let public = RelayMode::Default.relay_map();
     let mut on_public = false;

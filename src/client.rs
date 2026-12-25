@@ -55,7 +55,7 @@ impl std::error::Error for WrongPassword {}
 
 /// Клиент закрыт или ещё не успел запуститься. Внутри текст для пользователя.
 #[derive(Debug)]
-pub struct NotRunning(String);
+pub struct NotRunning(pub String);
 
 impl std::fmt::Display for NotRunning {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -116,7 +116,12 @@ impl TorrentClient {
             Self::Qbittorrent(q) => q.snapshot().await,
             Self::Utorrent(u) => {
                 let u = u.clone();
-                probe(tokio::task::spawn_blocking(move || u.snapshot()).await??).await
+                let snapshot = tokio::task::spawn_blocking(move || u.snapshot()).await??;
+                // В Windows порт уже проверен, а чужая сетевая программа могла бы ответить и за него.
+                if cfg!(windows) {
+                    return Ok(snapshot);
+                }
+                probe(snapshot).await
             }
             Self::Manual { port, hashes } => {
                 probe(Snapshot {
