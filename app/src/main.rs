@@ -16,7 +16,7 @@ use tauri_plugin_autostart::ManagerExt;
 use torrentspeedy::{
     client::parse_hash,
     deploy::{self, HostKey, Server},
-    engine::{Engine, Found, FoundServer, InstallRequest, QbStep, TorrentView, View, data_dir},
+    engine::{Engine, Found, FoundServer, InstallRequest, QbStep, TorrentsView, View, data_dir},
     i18n, log,
     relay::NetOptions,
     say,
@@ -40,9 +40,15 @@ fn text(e: anyhow::Error) -> String {
 
 #[tauri::command(async)]
 fn status(handle: AppHandle, app: App, updates: State<Updates>) -> Answer<Status> {
-    let view = app.view().map_err(text)?;
+    let window = handle.get_webview_window("main");
+    let visible = window.is_some_and(|w| w.is_visible().unwrap_or(false));
+    let view = app.view(visible).map_err(text)?;
     let update = updates.view(&handle);
-    Ok(Status { view, update })
+    Ok(Status {
+        view,
+        update,
+        visible,
+    })
 }
 
 #[derive(Serialize)]
@@ -50,6 +56,8 @@ struct Status {
     #[serde(flatten)]
     view: View,
     update: UpdateView,
+    /// Окно открыто, есть смысл спрашивать раздачи у клиента.
+    visible: bool,
 }
 
 #[tauri::command]
@@ -211,7 +219,7 @@ async fn install_server(
 }
 
 #[tauri::command]
-async fn torrents(app: App<'_>) -> Answer<Vec<TorrentView>> {
+async fn torrents(app: App<'_>) -> Answer<TorrentsView> {
     app.torrents().await.map_err(text)
 }
 
@@ -285,15 +293,42 @@ async fn use_manual(app: App<'_>, port: u16, links: Vec<String>) -> Answer<()> {
 }
 
 #[tauri::command(async)]
-fn autostart(handle: AppHandle, on: Option<bool>) -> Answer<bool> {
+fn autostart(handle: AppHandle, app: App, on: Option<bool>) -> Answer<bool> {
     let auto = handle.autolaunch();
-    match on {
-        Some(true) => auto.enable(),
-        Some(false) => auto.disable(),
-        None => Ok(()),
+    if let Some(on) = on {
+        if on { auto.enable() } else { auto.disable() }.map_err(|e| e.to_string())?;
+        app.autostart_set().map_err(text)?;
     }
-    .and_then(|()| auto.is_enabled())
-    .map_err(|e| e.to_string())
+    auto.is_enabled().map_err(|e| e.to_string())
+}
+
+/// Включает автозапуск тем, кто поставил программу, когда он по умолчанию был выключен.
+/// Новых пользователей об этом спрашивает первая настройка.
+fn autostart_by_default(handle: &AppHandle, engine: &Engine) -> anyhow::Result<()> {
+    // Копии для проверок и сборка разработчика сами себя в автозапуск не вписывают.
+    if cfg!(debug_assertions) || std::env::var_os("TORRENTSPEEDY_DATA_DIR").is_some() {
+        return Ok(());
+    }
+    let state = engine.store.load()?;
+    if state.autostart_set || state.client.is_none() {
+        return Ok(());
+    }
+    let auto = handle.autolaunch();
+    if !auto.is_enabled()? && !autostart_was_touched(&handle.package_info().name) {
+        auto.enable()?;
+        engine.notice(
+            t!("Теперь программа запускается вместе с Windows. Отключить это можно в настройках.")
+                .to_string(),
+        );
+    }
+    engine.autostart_set()
+}
+
+/// Эта запись остаётся в реестре, если автозапуск уже включали, а потом выключили в программе или в диспетчере задач.
+fn autostart_was_touched(name: &str) -> bool {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    let key = windows_registry::CURRENT_USER.open(KEY);
+    key.and_then(|k| k.get_value(name)).is_ok()
 }
 
 #[tauri::command(async)]
@@ -329,6 +364,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let engine = engine.clone();
         // Ошибку запуска покажет окно, она остаётся в состоянии.
         tauri::async_runtime::spawn(async move { engine.start().await });
+    }
+    if let Err(e) = autostart_by_default(app.handle(), &engine) {
+        say!(format!("{e:#}"));
     }
     app.manage(engine);
     app.manage(Updates::default());

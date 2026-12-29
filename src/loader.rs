@@ -207,6 +207,7 @@ impl Loader {
         Ok(Snapshot {
             listen: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, PORT)),
             hashes: active.map(|(h, _)| h.clone()).collect(),
+            down: None,
         })
     }
 

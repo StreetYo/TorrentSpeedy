@@ -12,4 +12,5 @@ mod process;
 pub mod relay;
 pub mod setup;
 pub mod state;
+pub mod stats;
 pub mod utorrent;

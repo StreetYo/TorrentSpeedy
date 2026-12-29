@@ -72,16 +72,26 @@ pub struct Snapshot {
     pub listen: Option<SocketAddrV4>,
     /// info_hash активных и точно не приватных раздач.
     pub hashes: BTreeSet<String>,
+    /// Вся загрузка клиента, байт в секунду, если он её сообщает.
+    pub down: Option<u64>,
 }
 
 /// Раздача в клиенте, как её показать в окне.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize)]
 pub struct LocalTorrent {
     pub hash: String,
     /// Пусто, если клиент не сообщает названий.
     pub name: String,
     /// От 0 до 1, если клиент это сообщает.
     pub progress: Option<f64>,
+    pub size: Option<u64>,
+    /// Сколько всего скачал и отдал сам клиент, вместе с обменом через программу.
+    pub down: Option<u64>,
+    pub up: Option<u64>,
+    /// Байт в секунду.
+    pub speed: Option<u64>,
+    /// Сколько секунд осталось.
+    pub eta: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -127,6 +137,7 @@ impl TorrentClient {
                 probe(Snapshot {
                     listen: Some(SocketAddrV4::new(Ipv4Addr::LOCALHOST, *port)),
                     hashes: hashes.clone(),
+                    down: None,
                 })
                 .await
             }
@@ -143,8 +154,7 @@ impl TorrentClient {
                 .iter()
                 .map(|h| LocalTorrent {
                     hash: h.clone(),
-                    name: String::new(),
-                    progress: None,
+                    ..Default::default()
                 })
                 .collect(),
             Self::Loader(_) => vec![],
@@ -220,7 +230,20 @@ struct Torrent {
     private: Option<bool>,
     name: String,
     progress: f64,
+    #[serde(default)]
+    dlspeed: i64,
+    #[serde(default)]
+    size: i64,
+    #[serde(default)]
+    downloaded: i64,
+    #[serde(default)]
+    uploaded: i64,
+    #[serde(default)]
+    eta: i64,
 }
+
+/// Так qBittorrent обозначает «неизвестно когда».
+const NEVER: i64 = 8_640_000;
 
 #[derive(Deserialize)]
 struct Peers {
@@ -341,6 +364,7 @@ impl Qbittorrent {
                 self.listen_ip(&prefs).await?,
                 prefs.listen_port,
             )),
+            down: Some(torrents.iter().map(|t| t.dlspeed.max(0) as u64).sum()),
             hashes: torrents
                 .into_iter()
                 // Если признак приватности неизвестен, считаем раздачу приватной.
@@ -362,6 +386,11 @@ impl Qbittorrent {
                 hash: t.hash.to_ascii_lowercase(),
                 name: t.name,
                 progress: Some(t.progress),
+                size: Some(t.size.max(0) as u64),
+                down: Some(t.downloaded.max(0) as u64),
+                up: Some(t.uploaded.max(0) as u64),
+                speed: Some(t.dlspeed.max(0) as u64),
+                eta: (1..NEVER).contains(&t.eta).then_some(t.eta as u64),
             })
             .collect())
     }

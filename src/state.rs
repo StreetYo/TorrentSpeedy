@@ -130,11 +130,17 @@ pub struct State {
     /// Не ставить новые версии без спроса.
     #[serde(default)]
     pub manual_update: bool,
-    /// Ускорять только раздачи из `chosen`, а не все подряд.
+    /// Автозапуск уже включён по умолчанию или выбран пользователем. Больше сами его не меняем.
+    #[serde(default)]
+    pub autostart_set: bool,
+    /// Новые раздачи не ускорять, пока их не включат: работают только раздачи из `chosen`.
     #[serde(default)]
     pub only_chosen: bool,
     #[serde(default)]
     pub chosen: BTreeSet<String>,
+    /// Обычный режим: ускоряется всё, кроме этих раздач.
+    #[serde(default)]
+    pub skipped: BTreeSet<String>,
     /// Только на сервере: кто управляет доступом к нему.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<EndpointId>,
@@ -146,8 +152,28 @@ impl State {
         if self.only_chosen {
             all & &self.chosen
         } else {
-            all.clone()
+            all - &self.skipped
         }
+    }
+
+    pub fn choose(&mut self, hash: &str, on: bool) {
+        // В обоих списках, чтобы выбор пережил смену режима.
+        let (yes, no) = if on {
+            (&mut self.chosen, &mut self.skipped)
+        } else {
+            (&mut self.skipped, &mut self.chosen)
+        };
+        no.remove(hash);
+        yes.insert(hash.into());
+    }
+
+    /// Меняет судьбу только новых раздач. Те, что уже есть (`all`), остаются как были.
+    pub fn set_only_chosen(&mut self, on: bool, all: &BTreeSet<String>) {
+        let picked = self.pick(all);
+        for hash in all {
+            self.choose(hash, picked.contains(hash));
+        }
+        self.only_chosen = on;
     }
 
     pub fn friend(&self, id: EndpointId) -> Option<&Friend> {
@@ -547,6 +573,20 @@ impl Store {
         }
     }
 
+    pub fn read_file(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let _lock = self.lock()?;
+        match fs::read(self.dir.join(name)) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn write_file(&self, name: &str, data: &[u8]) -> Result<()> {
+        let _lock = self.lock()?;
+        self.write_atomic(name, data)
+    }
+
     fn write_atomic(&self, name: &str, data: &[u8]) -> Result<()> {
         let tmp = self.dir.join(format!("{name}.tmp"));
         let mut opts = OpenOptions::new();
@@ -633,6 +673,21 @@ mod tests {
 
     fn people<const N: usize>() -> [EndpointId; N] {
         std::array::from_fn(|_| SecretKey::generate().public())
+    }
+
+    #[test]
+    fn only_new_torrents_follow_the_mode() {
+        let set = |all: &[&str]| all.iter().map(|h| h.to_string()).collect::<BTreeSet<_>>();
+        let mut s = State::default();
+        let old = set(&["a", "b"]);
+        s.choose("b", false);
+        assert_eq!(s.pick(&old), set(&["a"]));
+        s.set_only_chosen(true, &old);
+        assert_eq!(s.pick(&set(&["a", "b", "new"])), set(&["a"]));
+        s.choose("new", true);
+        s.set_only_chosen(false, &set(&["a", "b", "new"]));
+        let all = set(&["a", "b", "new", "newer"]);
+        assert_eq!(s.pick(&all), set(&["a", "new", "newer"]));
     }
 
     #[test]

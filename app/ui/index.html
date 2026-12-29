@@ -47,6 +47,7 @@
         <small>Раздачи с закрытых трекеров не добавляйте.</small>
       </label>
     </div>
+    <label class="check" id="setup-auto-field"><input type="checkbox" id="setup-auto" checked><span>Запускать вместе с Windows<small>Друзья смогут подключаться, даже если вы не открывали программу.</small></span></label>
     <p class="error" id="setup-error" role="alert"></p>
     <div class="buttons">
       <button type="button" class="plain" id="setup-cancel">Отмена</button>
@@ -80,95 +81,55 @@
   </section>
   <section id="trouble" class="notice" hidden>
     <p role="status">Связь с общими серверами обрывается, поэтому друзья могут не появиться. Если интернет работает, поможет VPN или свой сервер.</p>
-    <button class="primary" id="trouble-go">Серверы</button>
+    <button class="primary" id="trouble-go">Свой сервер</button>
   </section>
   <section id="hero">
-    <div>
-      <h1 id="hero-title"></h1>
-      <p id="hero-text"></p>
+    <div class="line-between">
+      <div class="grow">
+        <h1 id="hero-title"></h1>
+        <p id="hero-text"></p>
+      </div>
+      <button id="switch" role="switch" aria-checked="false" aria-label="Ускорение"><span></span></button>
     </div>
-    <button id="switch" role="switch" aria-checked="false" aria-label="Ускорение"><span></span></button>
+    <p id="total" hidden></p>
   </section>
 
-  <div id="client" class="line">
-    <span class="dot"></span>
-    <span class="grow"><b id="client-name"></b><small id="client-text"></small></span>
-    <button id="client-launch" class="primary" hidden>Запустить</button>
-    <button id="client-change" class="link">Сменить</button>
-  </div>
-  <button id="choice-open" class="line">
-    <span class="grow"><b>Что ускорять</b><small id="choice-text"></small></span>
-    <span class="link">Выбрать</span>
-  </button>
-
-  <section id="friends">
-    <h2>Друзья</h2>
-    <ul id="list"></ul>
-    <p id="empty">Здесь появятся друзья. Пригласите друга или вставьте код, который он прислал.</p>
-    <h2 id="loaders-title">Загрузка через сервер</h2>
-    <ul id="loaders"></ul>
-  </section>
-
-  <div class="buttons" id="actions">
-    <button class="secondary" id="open-join">Ввести код</button>
-    <button class="primary" id="open-invite">Пригласить друга</button>
-  </div>
-
-  <footer>
-    <button class="plain" id="open-servers"></button>
-    <button class="plain" id="open-settings">Настройки</button>
-  </footer>
-</main>
-
-<main id="servers" hidden>
-  <h1>Серверы</h1>
-  <p class="note">Когда соединиться напрямую не получается, обмен идёт через сервер. Без своего работают общие, они медленные.</p>
-  <ul id="server-list"></ul>
-  <div class="buttons stretch">
-    <button class="secondary" id="server-add">Добавить по коду</button>
-    <button class="primary" id="server-install">Установить свой</button>
-  </div>
-  <div class="buttons"><button class="plain" id="servers-back">Назад</button></div>
-</main>
-
-<main id="choice" hidden>
-  <h1>Что ускорять</h1>
-  <label class="line card">
-    <span class="grow"><b>Только выбранные раздачи</b><small>На остальные программа не тратит ни канал, ни компьютер: друзья их не видят и не качают.</small></span>
-    <input type="checkbox" class="toggle" role="switch" id="only-chosen">
-  </label>
-  <p class="error" id="choice-error" role="alert"></p>
-  <p class="note" id="choice-all">Сейчас ускоряются все активные раздачи, кроме закрытых трекеров.</p>
-  <section id="choice-some">
-    <h2>Раздачи</h2>
-    <ul id="choices"></ul>
-    <p class="none" id="choices-none"></p>
-    <p class="note">Новые раздачи сначала выключены. То, что вы отдали серверу, включается само.</p>
-  </section>
-  <div class="buttons"><button class="plain" id="choice-back">Назад</button></div>
-</main>
-
-<main id="loader" hidden>
-  <h1>Загрузка через сервер</h1>
-  <p class="note" id="loader-note"></p>
-  <p class="error" id="loader-error" role="alert"></p>
-  <section>
-    <h2>Качает сервер</h2>
-    <ul id="jobs"></ul>
-    <p class="none" id="jobs-none">Пока ничего. Выберите раздачу ниже.</p>
-  </section>
-  <section>
-    <h2>Ваши незаконченные раздачи</h2>
+  <section class="card">
+    <div class="head">
+      <h2>Раздачи</h2>
+      <span class="legend" id="legend"><i class="server"></i><span>сервер</span><i class="friend"></i><span>друзья</span><i class="other"></i><span>остальные</span></span>
+    </div>
     <ul id="torrents"></ul>
     <p class="none" id="torrents-none"></p>
+    <button id="client-launch" class="primary" hidden>Запустить</button>
+    <button class="line fold" id="done-open" aria-expanded="false"><span class="grow" id="done-text"></span><span class="link" id="done-link"></span></button>
+    <ul id="done" hidden></ul>
+    <p class="none" id="others" hidden></p>
   </section>
-  <section id="access">
-    <h2>Кто может качать</h2>
-    <ul id="people"></ul>
-    <p class="none" id="people-none">Сначала добавьте друга.</p>
-    <p class="note" id="access-note"></p>
+
+  <section class="card">
+    <div class="head">
+      <h2>Друзья</h2>
+      <button class="small" id="open-join">Ввести код</button>
+      <button class="small primary" id="open-invite">Пригласить</button>
+    </div>
+    <ul id="list"></ul>
+    <p class="none" id="empty">Здесь появятся друзья. Пригласите друга или вставьте код, который он прислал.</p>
   </section>
-  <div class="buttons"><button class="plain" id="loader-back">Назад</button></div>
+
+  <section class="card">
+    <div class="head">
+      <h2>Сервер</h2>
+      <button class="small" id="server-install">Подключить свой</button>
+    </div>
+    <ul id="servers"></ul>
+    <p class="none" id="servers-none">Пока работают общие серверы, они медленные. Свой ускоряет связь с друзьями и может сам качать раздачи.</p>
+  </section>
+
+  <footer>
+    <span id="client"><span class="dot"></span> <b id="client-name"></b> <span id="client-text"></span> <button id="client-change" class="link">Сменить</button></span>
+    <button class="link" id="open-settings">Настройки</button>
+  </footer>
 </main>
 
 <main id="install" hidden>
@@ -255,7 +216,7 @@
   <div id="install-done" hidden>
     <p><b id="install-host"></b> работает и проверен с этого компьютера.</p>
     <p>Новым друзьям доступ к серверу придёт вместе с приглашением. Тем, кого вы добавили раньше, отправьте код сервера: его вставляют через «Ввести код».</p>
-    <p id="install-access">Качать через сервер пока можете только вы. Дальше выберите, кому из друзей это разрешить.</p>
+    <p id="install-access">Качать через сервер пока можете только вы. Друзьям это разрешают на главном экране.</p>
     <div class="buttons">
       <button class="secondary" id="install-copy">Скопировать код сервера</button>
       <button class="primary" id="install-finish">Готово</button>
@@ -265,8 +226,13 @@
 
 <dialog id="server">
   <h2 id="server-name"></h2>
-  <p>Код даёт доступ к серверу. Отправляйте его только друзьям. Качать через сервер по нему нельзя, это право вы даёте отдельно.</p>
-  <button class="secondary" id="server-loader"></button>
+  <p id="server-text" class="lines" role="status"></p>
+  <section id="server-jobs">
+    <h3>Другие раздачи на сервере</h3>
+    <ul id="jobs"></ul>
+  </section>
+  <p class="note" id="server-note">Новые друзья получают доступ к серверу вместе с приглашением. Тем, кого вы добавили раньше, отправьте код сервера.</p>
+  <button class="secondary" id="server-loader">Включить загрузку торрентов</button>
   <p class="error" id="server-error" role="alert"></p>
   <div class="buttons">
     <button class="danger" id="server-remove">Удалить</button>
@@ -318,6 +284,7 @@
     <label class="field"><span>Ваше имя</span><input id="settings-name" maxlength="32" autocomplete="off" required></label>
     <label class="field"><span>Язык / Language</span><select id="settings-lang"></select></label>
     <label class="check"><input type="checkbox" id="settings-auto"><span>Запускать вместе с Windows</span></label>
+    <label class="check"><input type="checkbox" id="settings-new"><span>Ускорять новые раздачи сразу<small>Иначе каждую нужно включить самому.</small></span></label>
     <label class="check"><input type="checkbox" id="settings-update"><span>Обновлять программу автоматически</span></label>
     <div class="line-between"><span id="settings-version"></span><button type="button" class="plain" id="settings-check">Проверить обновления</button></div>
     <p class="note">Закрытое окно не выключает программу, она остаётся рядом с часами. Чтобы выйти совсем, нажмите там на значок правой кнопкой.</p>
@@ -337,19 +304,30 @@
     <button class="secondary"></button>
   </li>
 </template>
-<template id="person-row">
-  <li><label class="line">
-    <span class="grow"><b></b><small></small></span>
-    <input type="checkbox" class="toggle" role="switch">
-  </label></li>
+<template id="torrent">
+  <li class="torrent">
+    <div class="line">
+      <button class="name grow" aria-expanded="false"></button>
+      <button class="small help"></button>
+    </div>
+    <div class="bar"><i class="server"></i><i class="friend"></i><i class="other"></i></div>
+    <small class="state"></small>
+    <div class="details" hidden>
+      <table>
+        <thead><tr><th></th><th>Получено</th><th>Отдано</th><th>Сейчас</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <small class="job"></small>
+      <label class="line-between"><span>Ускорять эту раздачу</span><input type="checkbox" class="toggle" role="switch"></label>
+    </div>
+  </li>
 </template>
 <template id="row">
-  <li><button class="line">
+  <li class="line">
     <span class="dot"></span>
-    <span class="grow"><b></b><small></small></span>
-    <span class="speed"></span>
-    <span class="more" aria-hidden="true">⋯</span>
-  </button></li>
+    <button class="name grow"><b></b> <span class="speed"></span><small></small></button>
+    <button class="small access" hidden></button>
+  </li>
 </template>
 </body>
 </html>

@@ -18,3 +18,4 @@ tauri-plugin-single-instance = "2.5"
 tauri-plugin-updater = "2.12"
 tokio = { version = "1", features = ["sync", "time"] }
 torrentspeedy = { path = ".." }
+windows-registry = "0.6.1"

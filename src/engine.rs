@@ -25,6 +25,7 @@ use crate::{
     say,
     setup::{QbHome, utorrent_dir, utorrent_exe},
     state::{ClientConfig, DEFAULT_NAME, Friend, InviteCode, State, Store, clean_name, now},
+    stats::{Ledger, Share, Sum, Total},
     t,
 };
 
@@ -40,6 +41,7 @@ const LAUNCH_PAUSE: Duration = Duration::from_secs(20);
 
 pub struct Engine {
     pub store: Store,
+    ledger: Arc<Ledger>,
     key: SecretKey,
     opts: NetOptions,
     running: Mutex<Option<Running>>,
@@ -48,6 +50,8 @@ pub struct Engine {
     installing_server: tokio::sync::Mutex<()>,
     error: Mutex<Option<String>>,
     launched: Mutex<Option<Instant>>,
+    /// Новости самой программы. Остальные приходят из `Node`.
+    notices: Mutex<Vec<String>>,
 }
 
 struct Running {
@@ -62,8 +66,10 @@ pub struct View {
     running: bool,
     error: Option<String>,
     client: Option<ClientView>,
-    /// Ускоряются не все раздачи, а только отмеченные.
+    /// Новые раздачи не ускоряются, пока их не включат.
     only_chosen: bool,
+    /// Сколько получено и отдано через программу за всё время.
+    total: Total,
     friends: Vec<FriendView>,
     /// Свои серверы, по имени.
     servers: Vec<String>,
@@ -123,6 +129,8 @@ struct ClientView {
     torrents: Option<usize>,
     /// Сколько из них ускоряется.
     active: Option<usize>,
+    /// Вся загрузка, байт в секунду.
+    down: Option<u64>,
     error: Option<String>,
     /// Клиент закрыт, и программа может запустить его сама.
     can_launch: bool,
@@ -133,6 +141,14 @@ pub struct TorrentView {
     #[serde(flatten)]
     torrent: LocalTorrent,
     chosen: bool,
+    by: Vec<Share>,
+}
+
+#[derive(Serialize)]
+pub struct TorrentsView {
+    list: Vec<TorrentView>,
+    /// Сколько ещё раздач в клиенте: остановленные и с закрытых трекеров.
+    others: usize,
 }
 
 #[derive(Serialize)]
@@ -140,6 +156,7 @@ struct FriendView {
     id: String,
     name: String,
     pending: bool,
+    total: Sum,
     #[serde(flatten)]
     status: FriendStatus,
 }
@@ -155,6 +172,7 @@ struct LoaderView {
     /// Сервер уже знает об этих правах.
     applied: bool,
     report: Option<Report>,
+    total: Sum,
     #[serde(flatten)]
     status: FriendStatus,
 }
@@ -182,6 +200,7 @@ impl Engine {
     pub fn new(store: Store, opts: NetOptions) -> Result<Self> {
         Ok(Self {
             key: store.secret_key()?,
+            ledger: Ledger::open(store.clone()),
             store,
             opts,
             running: Mutex::default(),
@@ -189,7 +208,13 @@ impl Engine {
             installing_server: Default::default(),
             error: Mutex::default(),
             launched: Mutex::default(),
+            notices: Mutex::default(),
         })
+    }
+
+    /// Новость для окна программы, она покажется один раз.
+    pub fn notice(&self, text: String) {
+        self.notices.lock().unwrap().push(text);
     }
 
     pub fn id(&self) -> EndpointId {
@@ -222,7 +247,7 @@ impl Engine {
             .context(t!("сначала выберите торрент-клиент"))?;
         let client = TorrentClient::new(&config)?;
         let endpoint = relay::bind_endpoint(self.key.clone(), &state.relays, self.opts).await?;
-        let node = Node::new(endpoint, self.store.clone(), client);
+        let node = Node::new(endpoint, self.store.clone(), self.ledger.clone(), client);
         let task = tokio::spawn({
             let node = node.clone();
             async move {
@@ -474,30 +499,33 @@ impl Engine {
     // ---- выбор раздач ----
 
     /// Раздачи торрент-клиента, которые можно ускорять и отдавать серверу.
-    pub async fn torrents(&self) -> Result<Vec<TorrentView>> {
-        let all = self.working_node()?.torrents().await?;
-        let chosen = self.store.load()?.chosen;
+    pub async fn torrents(&self) -> Result<TorrentsView> {
+        let node = self.working_node()?;
+        let (all, others) = node.torrents().await?;
+        let picked = self.store.load()?.pick(&node.available());
         let view = |torrent: LocalTorrent| TorrentView {
-            chosen: chosen.contains(&torrent.hash),
+            chosen: picked.contains(&torrent.hash),
+            by: self.ledger.torrent(&torrent.hash),
             torrent,
         };
-        Ok(all.into_iter().map(view).collect())
+        Ok(TorrentsView {
+            list: all.into_iter().map(view).collect(),
+            others,
+        })
     }
 
-    /// Ускорять только отмеченные раздачи или все.
+    /// Ускорять ли новые раздачи сразу. Нынешние остаются как были, поэтому их список должен быть известен.
     pub fn set_only_chosen(&self, on: bool) -> Result<()> {
-        self.change_choice(|s| s.only_chosen = on)
+        if self.store.load()?.only_chosen == on {
+            return Ok(());
+        }
+        let all = self.working_node()?.available();
+        self.change_choice(|s| s.set_only_chosen(on, &all))
     }
 
     pub fn choose_torrent(&self, hash: &str, on: bool) -> Result<()> {
         let hash = parse_hash(hash)?;
-        self.change_choice(|s| {
-            if on {
-                s.chosen.insert(hash);
-            } else {
-                s.chosen.remove(&hash);
-            }
-        })
+        self.change_choice(|s| s.choose(&hash, on))
     }
 
     fn change_choice(&self, change: impl FnOnce(&mut State)) -> Result<()> {
@@ -566,10 +594,12 @@ impl Engine {
 
     pub fn rename_friend(&self, id: &str, name: &str) -> Result<()> {
         let id = parse_id(id)?;
-        self.store.update(|s| {
-            s.rename_friend(id, name);
-            Ok(())
-        })
+        self.store
+            .update(|s| {
+                s.rename_friend(id, name);
+                Ok(s.friend(id).map(|f| f.name.clone()))
+            })
+            .map(|name| self.ledger.meet(id, &name.unwrap_or_default(), false))
     }
 
     pub async fn set_client(&self, config: ClientConfig) -> Result<()> {
@@ -728,6 +758,14 @@ impl Engine {
         })
     }
 
+    /// Запоминает, что с автозапуском уже решено.
+    pub fn autostart_set(&self) -> Result<()> {
+        self.store.update(|s| {
+            s.autostart_set = true;
+            Ok(())
+        })
+    }
+
     /// Возвращает, ставить ли новые версии самостоятельно. `on` меняет настройку.
     pub fn auto_update(&self, on: Option<bool>) -> Result<bool> {
         if let Some(on) = on {
@@ -739,7 +777,8 @@ impl Engine {
         Ok(!self.store.load()?.manual_update)
     }
 
-    pub fn view(&self) -> Result<View> {
+    /// Новости отдаём, только когда окно открыто (`visible`), иначе их никто не увидит.
+    pub fn view(&self, visible: bool) -> Result<View> {
         let State {
             name,
             client,
@@ -766,6 +805,7 @@ impl Engine {
                 let members = report.as_ref().and_then(|r| r.members.as_ref());
                 Some(LoaderView {
                     id: f.id.to_string(),
+                    total: self.ledger.server(&f.name),
                     host: access.host,
                     from: access.from.map(|id| friend_name(id).unwrap_or_default()),
                     applied: status.online && members == Some(&access.allowed),
@@ -781,6 +821,7 @@ impl Engine {
             name,
             running: node.is_some(),
             only_chosen,
+            total: self.ledger.total(),
             error: self.error.lock().unwrap().clone(),
             client: client.map(|c| {
                 let stopped = matches!(&status, Some(Err(e)) if e.stopped);
@@ -802,6 +843,7 @@ impl Engine {
                     hashes,
                     torrents: counts.map(|(all, _)| all),
                     active: counts.map(|(_, active)| active),
+                    down: node.as_ref().and_then(|n| n.client_down()),
                     error: status.and_then(|s| s.err()).map(|e| e.text),
                     can_launch,
                 }
@@ -812,13 +854,20 @@ impl Engine {
                     id: f.id.to_string(),
                     name: f.name,
                     pending: f.pending.is_some(),
+                    total: self.ledger.person(f.id),
                     status: friend_status(f.id),
                 })
                 .collect(),
             servers: relays.iter().map(Relay::host).collect(),
             loaders,
             server_state: node.as_ref().map(|n| n.relay_state()).unwrap_or_default(),
-            notices: node.map(|n| n.take_notices()).unwrap_or_default(),
+            notices: if visible {
+                let mut all = std::mem::take(&mut *self.notices.lock().unwrap());
+                all.extend(node.iter().flat_map(|n| n.take_notices()));
+                all
+            } else {
+                vec![]
+            },
         })
     }
 }

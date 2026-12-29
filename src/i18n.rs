@@ -348,10 +348,13 @@ mod tests {
                 let ready = translate(texts, text);
                 assert!(!is_russian(&ready), "{}: нет перевода: {text}", lang.0);
             }
+            let extra = |key: &&String| {
+                let used = |s: &String| s == *key || capture(key, s).is_some();
+                !code.contains(*key) && !scripts.iter().any(used)
+            };
+            let extra: Vec<_> = texts.keys().filter(extra).collect();
+            assert!(extra.is_empty(), "{}: лишний перевод: {extra:#?}", lang.0);
             for (key, ready) in texts {
-                let used = |s: &String| s == key || capture(key, s).is_some();
-                let used = code.contains(key) || scripts.iter().any(used);
-                assert!(used, "{}: лишний перевод: {key}", lang.0);
                 let wanted = names(key.split('|').next().unwrap());
                 for form in ready.split('|') {
                     assert_eq!(names(form), wanted, "{}: подстановки: {key}", lang.0);

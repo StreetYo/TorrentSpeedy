@@ -4,7 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -26,12 +26,13 @@ use tokio::{
 use serde::Serialize;
 
 use crate::{
-    client::{LocalTorrent, NotRunning, Snapshot, TorrentClient},
+    client::{LocalTorrent, NotRunning, Snapshot, TorrentClient, parse_hash},
     i18n::{self, foreign},
     loader::{Ask, Loader, MAX_ANSWER, MAX_ASK, Report},
     relay::Relay,
     say,
     state::{DEFAULT_NAME, Friend, INVITE_SECRET_LEN, Offer, State, Store, clean_name, now},
+    stats::{Ledger, Meter, Sum},
     t,
 };
 
@@ -44,6 +45,9 @@ const STREAM_SYNC: u8 = 1;
 const STREAM_LOADER: u8 = 2;
 /// Вопрос другу: через какие твои серверы мне можно качать.
 const STREAM_OFFERS: u8 = 3;
+/// Какая раздача идёт по туннелю: номер потока и info_hash. Он и так есть у обоих, нужен для статистики.
+/// Старые версии незнакомый поток просто закрывают.
+const STREAM_LABEL: u8 = 4;
 
 const TAG_LEN: usize = 16;
 type Tag = [u8; TAG_LEN];
@@ -58,6 +62,7 @@ const REDIAL_DELAY: Duration = Duration::from_secs(3);
 const DENIED_DELAY: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
 const SYNC_EVERY: Duration = Duration::from_secs(10);
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 /// Как часто спрашивать у сервера, что он скачал.
 const REPORT_EVERY: Duration = Duration::from_secs(3);
 /// Сервер отвечает после того, как освободит место и примет раздачу.
@@ -81,6 +86,8 @@ struct Session {
 struct Traffic {
     tunnels: AtomicUsize,
     common: AtomicUsize,
+    /// Общая раздача, если она одна.
+    only: Mutex<Option<String>>,
     down: AtomicU64,
     up: AtomicU64,
     /// Есть общие раздачи, но ни один из двух клиентов не умеет добавлять пиров.
@@ -129,6 +136,7 @@ pub struct ClientError {
 pub struct Node {
     pub endpoint: Endpoint,
     store: Store,
+    ledger: Arc<Ledger>,
     client: TorrentClient,
     client_error: Mutex<Option<ClientError>>,
     relay_state: Mutex<RelayState>,
@@ -139,6 +147,8 @@ pub struct Node {
     snapshot: watch::Sender<Snapshot>,
     /// Все раздачи клиента, из которых пользователь выбирает.
     available: Mutex<BTreeSet<String>>,
+    /// Вся загрузка клиента, байт в секунду. В снимке её нет: она меняется всё время, а сверку начинает любая перемена.
+    client_down: Mutex<Option<u64>>,
     sessions: Mutex<HashMap<EndpointId, Session>>,
     dialing: Mutex<HashSet<EndpointId>>,
     /// Последний ответ каждого сервера, который качает раздачи.
@@ -146,10 +156,16 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn new(endpoint: Endpoint, store: Store, client: TorrentClient) -> Arc<Self> {
+    pub fn new(
+        endpoint: Endpoint,
+        store: Store,
+        ledger: Arc<Ledger>,
+        client: TorrentClient,
+    ) -> Arc<Self> {
         Arc::new(Self {
             endpoint,
             store,
+            ledger,
             client,
             client_error: Mutex::new(Some(ClientError {
                 text: t!("подключаюсь к торрент-клиенту").to_string(),
@@ -160,6 +176,7 @@ impl Node {
             notices: Mutex::default(),
             snapshot: watch::Sender::new(Snapshot::default()),
             available: Mutex::default(),
+            client_down: Mutex::default(),
             sessions: Mutex::default(),
             dialing: Mutex::default(),
             reports: Mutex::default(),
@@ -171,8 +188,24 @@ impl Node {
         tokio::join!(
             self.clone().accept_loop(),
             self.clone().dial_loop(),
-            self.poll_client()
+            self.poll_client(),
+            self.save_stats()
         );
+    }
+
+    async fn save_stats(&self) {
+        loop {
+            sleep(SAVE_EVERY).await;
+            if let Err(e) = self.ledger.save() {
+                say!(format!("{e:#}"));
+            }
+        }
+    }
+
+    /// Сервер, который качает раздачи, статистику не ведёт: она нужна людям, а не ему.
+    fn meter(&self, who: EndpointId, hash: Arc<OnceLock<String>>) -> Option<Meter> {
+        let person = self.loader().is_none();
+        person.then(|| Meter::new(self.ledger.clone(), who, hash))
     }
 
     pub async fn shutdown(&self) {
@@ -181,6 +214,9 @@ impl Node {
             s.conn.close(CODE_BYE.into(), b"bye");
         }
         self.endpoint.close().await;
+        if let Err(e) = self.ledger.save() {
+            say!(format!("{e:#}"));
+        }
     }
 
     /// Почему клиент недоступен или сколько в нём подходящих раздач и сколько из них ускоряется.
@@ -194,12 +230,22 @@ impl Node {
         }
     }
 
-    /// Раздачи клиента, которые можно ускорять.
-    pub async fn torrents(&self) -> Result<Vec<LocalTorrent>> {
+    pub fn client_down(&self) -> Option<u64> {
+        *self.client_down.lock().unwrap()
+    }
+
+    /// Раздачи клиента, которые можно ускорять, и сколько в нём остальных.
+    pub async fn torrents(&self) -> Result<(Vec<LocalTorrent>, usize)> {
         let mut all = self.client.torrents().await?;
+        let total = all.len();
         let available = self.available.lock().unwrap();
         all.retain(|t| available.contains(&t.hash));
-        Ok(all)
+        let others = total - all.len();
+        Ok((all, others))
+    }
+
+    pub fn available(&self) -> BTreeSet<String> {
+        self.available.lock().unwrap().clone()
     }
 
     /// Применяет новый выбор раздач, не дожидаясь следующего опроса клиента.
@@ -287,6 +333,7 @@ impl Node {
                     (Default::default(), State::default(), Some(error))
                 }
             };
+            *self.client_down.lock().unwrap() = snap.down.take();
             let picked = state.pick(&snap.hashes);
             *self.available.lock().unwrap() = std::mem::replace(&mut snap.hashes, picked);
             let old = std::mem::replace(&mut *self.client_error.lock().unwrap(), error.clone());
@@ -571,6 +618,8 @@ impl Node {
             }
         };
         let traffic = self.traffic(friend.id);
+        self.ledger
+            .meet(friend.id, &friend.name, friend.loader.is_some());
         tokio::select! {
             r = self.accept_streams(conn, friend.id, ip, &traffic) => r,
             r = self.watch_friend(friend) => r,
@@ -597,9 +646,10 @@ impl Node {
         ip: Ipv4Addr,
         traffic: &Arc<Traffic>,
     ) -> Result<()> {
+        let labels = Arc::new(Labels::default());
         loop {
             let (send, mut recv) = conn.accept_bi().await?;
-            let (node, traffic) = (self.clone(), traffic.clone());
+            let (node, traffic, labels) = (self.clone(), traffic.clone(), labels.clone());
             tokio::spawn(async move {
                 let mut kind = [0u8];
                 if !matches!(
@@ -609,7 +659,17 @@ impl Node {
                     return;
                 }
                 let _ = match kind[0] {
-                    STREAM_TUNNEL => node.tunnel_to_client(send, recv, ip, traffic).await,
+                    STREAM_TUNNEL => {
+                        let stream = send.id().into();
+                        let link = Link {
+                            traffic,
+                            meter: node.meter(id, labels.of(stream)),
+                        };
+                        let result = node.tunnel_to_client(send, recv, ip, &link).await;
+                        labels.forget(stream);
+                        result
+                    }
+                    STREAM_LABEL => node.take_label(recv, &labels).await,
                     STREAM_SYNC => node.answer_sync(send, recv).await,
                     STREAM_LOADER => node.answer_loader(id, send, recv).await,
                     STREAM_OFFERS => node.answer_offers(id, send).await,
@@ -625,7 +685,7 @@ impl Node {
         send: SendStream,
         recv: RecvStream,
         ip: Ipv4Addr,
-        traffic: Arc<Traffic>,
+        link: &Link,
     ) -> Result<()> {
         let listen = self.snapshot.borrow().listen;
         let target = SocketAddr::V4(listen.context(t!("порт раздачи неизвестен"))?);
@@ -635,7 +695,19 @@ impl Node {
             Ok(()) => timeout(STEP_TIMEOUT, socket.connect(target)).await??,
             Err(_) => timeout(STEP_TIMEOUT, TcpStream::connect(target)).await??,
         };
-        pipe(tcp, send, recv, &traffic).await;
+        pipe(tcp, send, recv, link).await;
+        Ok(())
+    }
+
+    async fn take_label(&self, mut recv: RecvStream, labels: &Labels) -> Result<()> {
+        let msg = timeout(STEP_TIMEOUT, recv.read_to_end(LABEL_LEN)).await??;
+        ensure!(msg.len() == LABEL_LEN, t!("короткий запрос"));
+        let (stream, hash) = msg.split_at(8);
+        let hash = parse_hash(std::str::from_utf8(hash)?)?;
+        // Чужие раздачи в статистику не попадут.
+        if self.snapshot.borrow().hashes.contains(&hash) {
+            let _ = labels.of(u64::from_be_bytes(stream.try_into()?)).set(hash);
+        }
         Ok(())
     }
 
@@ -690,6 +762,7 @@ impl Node {
             let nobody = !common.is_empty() && me == Adds::No && friend_adds == Adds::No;
             traffic.nobody_adds.store(nobody, Ordering::Relaxed);
             traffic.common.store(common.len(), Ordering::Relaxed);
+            *traffic.only.lock().unwrap() = common.first().filter(|_| common.len() == 1).cloned();
 
             let mb = |n: &AtomicU64| format!("{:.1}", n.load(Ordering::Relaxed) as f64 / 1e6);
             let line = t!(
@@ -723,7 +796,12 @@ impl Node {
                 Entry::Occupied(e) => e.into_mut(),
                 Entry::Vacant(e) => {
                     let addr = (door_ip(ip), door_port(friend.slot, hash));
-                    e.insert(Door::open(conn, addr.into(), traffic).await?)
+                    let hash = Arc::new(OnceLock::from(hash.clone()));
+                    let link = Link {
+                        traffic: traffic.clone(),
+                        meter: self.meter(friend.id, hash.clone()),
+                    };
+                    e.insert(Door::open(conn, addr.into(), hash, link).await?)
                 }
             };
             self.client.ensure_peer(hash, door.addr).await?;
@@ -1025,7 +1103,12 @@ struct Door {
 }
 
 impl Door {
-    async fn open(conn: &Connection, addr: SocketAddr, traffic: &Arc<Traffic>) -> Result<Self> {
+    async fn open(
+        conn: &Connection,
+        addr: SocketAddr,
+        hash: Arc<OnceLock<String>>,
+        link: Link,
+    ) -> Result<Self> {
         // Постоянный порт удобнее клиенту; если он занят, подойдёт любой.
         let listener = match TcpListener::bind(addr).await {
             Ok(l) => l,
@@ -1035,7 +1118,13 @@ impl Door {
         };
         let addr = listener.local_addr()?;
         let mut tasks = JoinSet::new();
-        tasks.spawn(accept_local(conn.clone(), listener, addr, traffic.clone()));
+        tasks.spawn(accept_local(
+            conn.clone(),
+            listener,
+            addr,
+            hash,
+            link.into(),
+        ));
         Ok(Self {
             addr,
             _tasks: tasks,
@@ -1064,7 +1153,8 @@ async fn accept_local(
     conn: Connection,
     listener: TcpListener,
     addr: SocketAddr,
-    traffic: Arc<Traffic>,
+    hash: Arc<OnceLock<String>>,
+    link: Arc<Link>,
 ) {
     let mut open = JoinSet::new();
     loop {
@@ -1080,15 +1170,67 @@ async fn accept_local(
         if !from.ip().is_loopback() && from.ip() != addr.ip() {
             continue;
         }
-        let (conn, traffic) = (conn.clone(), traffic.clone());
+        let (conn, hash, link) = (conn.clone(), hash.clone(), link.clone());
         open.spawn(async move {
             let Ok(Ok((mut send, recv))) = timeout(STEP_TIMEOUT, conn.open_bi()).await else {
                 return;
             };
             if send.write_all(&[STREAM_TUNNEL]).await.is_ok() {
-                pipe(tcp, send, recv, &traffic).await;
+                let label = send_label(&conn, send.id().into(), hash.get().map_or("", |h| h));
+                let _ = tokio::join!(label, pipe(tcp, send, recv, &link));
             }
         });
+    }
+}
+
+const LABEL_LEN: usize = 8 + 40;
+
+/// Говорит другу, какая раздача идёт по этому потоку. Без этого обмен тоже работает.
+async fn send_label(conn: &Connection, stream: u64, hash: &str) -> Result<()> {
+    let (mut send, _recv) = conn.open_bi().await?;
+    send.write_all(&[STREAM_LABEL]).await?;
+    send.write_all(&stream.to_be_bytes()).await?;
+    send.write_all(hash.as_bytes()).await?;
+    send.finish()?;
+    // Пока друг не прочитал, поток закрывать нельзя.
+    let _ = send.stopped().await;
+    Ok(())
+}
+
+/// Раздачи, которые друг назвал для своих туннелей. Имя и сам туннель приходят в любом порядке.
+#[derive(Default)]
+struct Labels(Mutex<HashMap<u64, Arc<OnceLock<String>>>>);
+
+impl Labels {
+    fn of(&self, stream: u64) -> Arc<OnceLock<String>> {
+        let mut all = self.0.lock().unwrap();
+        // Имя без туннеля хранить незачем, и копить их другу не даём.
+        if all.len() >= MAX_LABELS {
+            all.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        all.entry(stream).or_default().clone()
+    }
+
+    fn forget(&self, stream: u64) {
+        self.0.lock().unwrap().remove(&stream);
+    }
+}
+
+const MAX_LABELS: usize = 1000;
+
+/// Куда записывать байты одного соединения.
+struct Link {
+    traffic: Arc<Traffic>,
+    meter: Option<Meter>,
+}
+
+impl Link {
+    fn count(&self, sum: Sum) {
+        self.traffic.down.fetch_add(sum.down, Ordering::Relaxed);
+        self.traffic.up.fetch_add(sum.up, Ordering::Relaxed);
+        if let Some(meter) = &self.meter {
+            meter.count(sum, || self.traffic.only.lock().unwrap().clone());
+        }
     }
 }
 
@@ -1108,20 +1250,20 @@ impl Drop for Counted<'_> {
     }
 }
 
-async fn pipe(tcp: TcpStream, send: SendStream, recv: RecvStream, traffic: &Traffic) {
+async fn pipe(tcp: TcpStream, send: SendStream, recv: RecvStream, link: &Link) {
     let _ = tcp.set_nodelay(true);
-    let _counted = Counted::new(&traffic.tunnels);
+    let _counted = Counted::new(&link.traffic.tunnels);
     let (from_client, to_client) = tcp.into_split();
     let _ = tokio::try_join!(
-        copy_counted(from_client, send, &traffic.up),
-        copy_counted(recv, to_client, &traffic.down)
+        copy_counted(from_client, send, |up| link.count(Sum { up, down: 0 })),
+        copy_counted(recv, to_client, |down| link.count(Sum { down, up: 0 }))
     );
 }
 
 async fn copy_counted(
     mut from: impl AsyncRead + Unpin,
     mut to: impl AsyncWrite + Unpin,
-    count: &AtomicU64,
+    count: impl Fn(u64),
 ) -> std::io::Result<()> {
     let mut buf = vec![0; 64 * 1024];
     loop {
@@ -1130,7 +1272,7 @@ async fn copy_counted(
             return to.shutdown().await;
         }
         to.write_all(&buf[..n]).await?;
-        count.fetch_add(n as u64, Ordering::Relaxed);
+        count(n as u64);
     }
 }
 
@@ -1205,7 +1347,7 @@ mod tests {
             hashes: vec![HASH.into()],
         };
         let client = TorrentClient::new(&config).unwrap();
-        let node = Node::new(ep, store.clone(), client);
+        let node = Node::new(ep, store.clone(), Ledger::open(store.clone()), client);
         tokio::spawn(node.clone().run());
         node
     }
@@ -1315,7 +1457,7 @@ mod tests {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/test-data/loader");
         let config = ClientConfig::Loader { dir: dir.into() };
         let client = TorrentClient::new(&config).unwrap();
-        let node = Node::new(server, st.clone(), client);
+        let node = Node::new(server, st.clone(), Ledger::open(st.clone()), client);
         tokio::spawn(node.clone().run());
 
         let member = |ep: &Endpoint| Member {
@@ -1445,7 +1587,12 @@ mod tests {
         // Локальный адрес друга ведёт в его клиент. Номер отдельный от соседних тестов.
         let traffic = Arc::default();
         let addr = (Ipv4Addr::new(127, 77, 0, 77), door_port(77, HASH));
-        let door = Door::open(&conn, addr.into(), &traffic).await.unwrap();
+        let hash = Arc::new(OnceLock::from(HASH.to_string()));
+        let link = Link {
+            traffic: Arc::clone(&traffic),
+            meter: nb.meter(na.endpoint.id(), hash.clone()),
+        };
+        let door = Door::open(&conn, addr.into(), hash, link).await.unwrap();
         let addr = door.addr;
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(b"ping").await.unwrap();
@@ -1455,6 +1602,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf, b"ping");
+        // Обе стороны знают, кто и в какой раздаче это передал.
+        let four = Sum { down: 4, up: 4 };
+        assert_eq!(nb.ledger.person(na.endpoint.id()), four);
+        assert_eq!(nb.ledger.torrent(HASH)[0].sum, four);
+        tcp.write_all(b"ping").await.unwrap();
+        timeout(STEP_TIMEOUT, async {
+            while na.ledger.torrent(HASH).is_empty() {
+                sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("друг не узнал, какая это раздача");
 
         // Раздачу перестали ускорять: обрываются и новые, и уже открытые соединения.
         drop(door);

@@ -159,10 +159,14 @@ impl Utorrent {
             if is_public {
                 let caption = item.get("caption").and_then(Value::text);
                 let finished = item.get("completed_on").and_then(Value::int);
+                let bytes = |key| item.get(key).and_then(Value::int).map(|n| n.max(0) as u64);
                 let torrent = LocalTorrent {
                     hash: hash.clone(),
                     name: caption.unwrap_or_default().into(),
                     progress: finished.filter(|t| *t > 0).map(|_| 1.0),
+                    down: bytes("downloaded"),
+                    up: bytes("uploaded"),
+                    ..Default::default()
                 };
                 torrents.push((torrent, path));
                 snapshot.hashes.insert(hash);
@@ -210,7 +214,7 @@ fn read_torrent(data: &[u8]) -> Option<LocalTorrent> {
             return Some(LocalTorrent {
                 hash: HEXLOWER.encode(hash.as_ref()),
                 name: info.get("name").and_then(Value::text).unwrap_or("").into(),
-                progress: None,
+                ..Default::default()
             });
         }
     }
