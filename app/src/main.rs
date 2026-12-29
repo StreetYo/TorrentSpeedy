@@ -16,7 +16,9 @@ use tauri_plugin_autostart::ManagerExt;
 use torrentspeedy::{
     client::parse_hash,
     deploy::{self, HostKey, Server},
-    engine::{Engine, Found, FoundServer, InstallRequest, QbStep, TorrentsView, View, data_dir},
+    engine::{
+        Connected, Engine, Found, FoundServer, InstallRequest, QbStep, TorrentsView, View, data_dir,
+    },
     i18n, log,
     relay::NetOptions,
     say,
@@ -131,9 +133,9 @@ fn suggested_name() -> String {
 
 /// Приглашение бесполезно при выключенной программе, поэтому включаем её.
 #[tauri::command]
-async fn invite(app: App<'_>) -> Answer<String> {
+async fn invite(app: App<'_>, loader: bool) -> Answer<String> {
     app.set_enabled(true).await.map_err(text)?;
-    app.invite(INVITE_MINUTES).map_err(text)
+    app.invite(INVITE_MINUTES, loader).map_err(text)
 }
 
 #[tauri::command]
@@ -193,7 +195,7 @@ async fn connect_server(
     fingerprint: String,
     take_loader: bool,
     progress: Channel<String>,
-) -> Answer<String> {
+) -> Answer<Connected> {
     let progress = |line| {
         let _ = progress.send(line);
     };
@@ -209,7 +211,7 @@ async fn install_server(
     fingerprint: String,
     what: InstallRequest,
     progress: Channel<String>,
-) -> Answer<String> {
+) -> Answer<Connected> {
     let progress = |line| {
         let _ = progress.send(line);
     };
@@ -354,10 +356,7 @@ fn quit(handle: &AppHandle) {
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Arc::new(Engine::new(
-        Store::open(data_dir()?)?,
-        NetOptions::default(),
-    )?);
+    let engine = Engine::new(Store::open(data_dir()?)?, NetOptions::default())?;
     engine.start_language()?;
     let state = engine.store.load()?;
     if state.enabled && state.client.is_some() {

@@ -19,7 +19,7 @@ fail() { echo "ОШИБКА: $*" >&2; exit 1; }
 
 [ "$(uname -m)" = x86_64 ] || fail "загрузка торрентов работает только на серверах x86_64, а здесь $(uname -m)"
 [ "$(df -Pk /opt | awk 'NR == 2 {print $4}')" -gt "$NEED_KB" ] || fail "на сервере меньше 4 ГБ свободного места"
-if ! docker inspect "$NAME" >/dev/null 2>&1 && ss -Hltnu "sport = :$PORT" | grep -q .; then
+if ! docker container inspect "$NAME" >/dev/null 2>&1 && ss -Hltnu "sport = :$PORT" | grep -q .; then
     fail "порт $PORT занят другой программой"
 fi
 

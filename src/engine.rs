@@ -1,10 +1,10 @@
 //! Включение и выключение ускорения. Этим пользуются и окно, и консольная программа.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -50,6 +50,8 @@ pub struct Engine {
     installing_server: tokio::sync::Mutex<()>,
     error: Mutex<Option<String>>,
     launched: Mutex<Option<Instant>>,
+    /// Чтобы узел мог попросить о перезапуске.
+    me: Weak<Engine>,
     /// Новости самой программы. Остальные приходят из `Node`.
     notices: Mutex<Vec<String>>,
 }
@@ -73,6 +75,8 @@ pub struct View {
     friends: Vec<FriendView>,
     /// Свои серверы, по имени.
     servers: Vec<String>,
+    /// Какие из них получены от друзей и от кого.
+    server_from: BTreeMap<String, String>,
     server_state: RelayState,
     /// Серверы, через которые можно качать.
     loaders: Vec<LoaderView>,
@@ -97,6 +101,14 @@ pub struct FoundServer {
     email: String,
     running: bool,
     loader: FoundLoader,
+}
+
+/// Сервер подключён.
+#[derive(Serialize)]
+pub struct Connected {
+    host: String,
+    /// Почему не включилась загрузка торрентов, хотя её просили. Связь при этом работает.
+    problem: Option<String>,
 }
 
 #[derive(Serialize, Clone, Copy, PartialEq)]
@@ -156,6 +168,8 @@ struct FriendView {
     id: String,
     name: String,
     pending: bool,
+    /// Друг знает о наших нынешних серверах.
+    knows_servers: bool,
     total: Sum,
     #[serde(flatten)]
     status: FriendStatus,
@@ -197,9 +211,11 @@ pub enum QbStep {
 }
 
 impl Engine {
-    pub fn new(store: Store, opts: NetOptions) -> Result<Self> {
-        Ok(Self {
-            key: store.secret_key()?,
+    pub fn new(store: Store, opts: NetOptions) -> Result<Arc<Self>> {
+        let key = store.secret_key()?;
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            key,
             ledger: Ledger::open(store.clone()),
             store,
             opts,
@@ -209,7 +225,7 @@ impl Engine {
             error: Mutex::default(),
             launched: Mutex::default(),
             notices: Mutex::default(),
-        })
+        }))
     }
 
     /// Новость для окна программы, она покажется один раз.
@@ -241,17 +257,25 @@ impl Engine {
             return Ok(());
         }
         let lock = self.store.lock_run()?;
-        let state = self.store.load()?;
-        let config = state
-            .client
-            .context(t!("сначала выберите торрент-клиент"))?;
-        let client = TorrentClient::new(&config)?;
-        let endpoint = relay::bind_endpoint(self.key.clone(), &state.relays, self.opts).await?;
+        let mut state = self.store.load()?;
+        if state.forget_retired(now()) {
+            self.store.update(|s| Ok(s.forget_retired(now())))?;
+        }
+        let config = state.client.as_ref();
+        let config = config.context(t!("сначала выберите торрент-клиент"))?;
+        let client = TorrentClient::new(config)?;
+        let relays = state.active_relays();
+        let spare = state.retired_relays();
+        let endpoint = relay::bind_endpoint(self.key.clone(), &relays, &spare, self.opts).await?;
         let node = Node::new(endpoint, self.store.clone(), self.ledger.clone(), client);
         let task = tokio::spawn({
-            let node = node.clone();
+            let (node, me) = (node.clone(), self.me.clone());
             async move {
-                tokio::join!(node.clone().run(), relay::guard(&node, &state.relays));
+                let follow = async {
+                    node.relays_changed.notified().await;
+                    Engine::restart_later(me);
+                };
+                tokio::join!(node.clone().run(), relay::guard(&node, &relays), follow);
             }
         });
         say!(t!("Ускорение включено."));
@@ -277,6 +301,16 @@ impl Engine {
             r.node.shutdown().await;
             say!(t!("Ускорение выключено."));
         }
+    }
+
+    /// Перезапуск останавливает задачу, которая о нём попросила, поэтому идёт отдельно от неё.
+    fn restart_later(me: Weak<Self>) {
+        tokio::spawn(async move {
+            if let Some(engine) = me.upgrade() {
+                say!(t!("Серверы изменились, подключаюсь заново."));
+                let _ = engine.restart().await;
+            }
+        });
     }
 
     /// Применяет новый клиент или relay, если ускорение включено.
@@ -312,9 +346,10 @@ impl Engine {
         })
     }
 
-    pub fn invite(&self, minutes: u64) -> Result<String> {
+    /// `loader`: другу сразу можно качать через наши серверы.
+    pub fn invite(&self, minutes: u64, loader: bool) -> Result<String> {
         self.store
-            .update(|s| s.create_invite(self.id(), minutes * 60, now()))
+            .update(|s| s.create_invite(self.id(), minutes * 60, now(), loader))
     }
 
     pub async fn join(&self, code: &str, name: Option<&str>) -> Result<()> {
@@ -353,24 +388,27 @@ impl Engine {
     pub async fn add_server(&self, code: &str) -> Result<String> {
         let relay = Relay::decode(code)?;
         let host = relay.host();
-        self.save_server(relay).await?;
+        self.save_server(relay, false).await?;
         Ok(host)
     }
 
-    async fn save_server(&self, relay: Relay) -> Result<()> {
-        let changed = self.store.update(|s| {
-            let changed = !s.relays.contains(&relay);
-            s.add_relay(relay);
-            Ok(changed)
-        })?;
-        if changed {
-            self.restart().await?;
+    async fn save_server(&self, relay: Relay, mine: bool) -> Result<()> {
+        if self.store.update(|s| Ok(s.add_relay(relay, None, mine)))? {
+            self.move_to_new_relays().await?;
         }
         Ok(())
     }
 
+    /// Сначала рассказываем друзьям, потом переходим сами: после перехода прежнего пути может не быть.
+    async fn move_to_new_relays(&self) -> Result<()> {
+        if let Some(node) = self.node() {
+            node.tell_everyone().await;
+        }
+        self.restart().await
+    }
+
     fn server(&self, host: &str) -> Result<Relay> {
-        let relays = self.store.load()?.relays;
+        let relays = self.store.load()?.active_relays();
         let found = relays.into_iter().find(|r| r.host() == host);
         found.context(t!("такого сервера нет"))
     }
@@ -402,11 +440,11 @@ impl Engine {
             ));
         }
         self.store.update(|s| {
-            s.relays.retain(|r| r.host() != host);
+            s.remove_relay(host, now());
             s.friends.retain(|f| !own(f));
             Ok(())
         })?;
-        self.restart().await
+        self.move_to_new_relays().await
     }
 
     /// Узнаёт, не стоит ли на сервере уже всё, что нужно. Ничего не меняет.
@@ -432,7 +470,7 @@ impl Engine {
         fingerprint: &str,
         take_loader: bool,
         progress: impl Fn(String),
-    ) -> Result<String> {
+    ) -> Result<Connected> {
         let _busy = self.installing_server.lock().await;
         progress(t!("Читаю настройки сервера...").to_string());
         let found = deploy::look(server, fingerprint).await?;
@@ -455,16 +493,28 @@ impl Engine {
         }
         let loader = loader.and_then(|l| l.id).filter(|_| mine);
         say!(t!("{host}: подключён готовый сервер.", host = relay.host()));
-        self.keep_server(relay, loader).await
+        self.keep_server(relay, Ok(loader)).await
     }
 
-    async fn keep_server(&self, relay: Relay, loader: Option<EndpointId>) -> Result<String> {
+    async fn keep_server(
+        &self,
+        relay: Relay,
+        loader: Result<Option<EndpointId>>,
+    ) -> Result<Connected> {
         let host = relay.host();
+        let (loader, problem) = match loader {
+            Ok(id) => (id, None),
+            Err(e) => {
+                let e = format!("{e:#}");
+                say!(t!("{host}: загрузка торрентов не включилась: {e}", host, e));
+                (None, Some(e))
+            }
+        };
         if let Some(id) = loader {
             self.store.update(|s| s.add_own_loader(id, &host))?;
         }
-        self.save_server(relay).await?;
-        Ok(host)
+        self.save_server(relay, true).await?;
+        Ok(Connected { host, problem })
     }
 
     /// Ставит relay на сервер пользователя. Доступ к серверу нигде не сохраняется.
@@ -474,7 +524,7 @@ impl Engine {
         fingerprint: &str,
         what: &InstallRequest,
         progress: impl Fn(String),
-    ) -> Result<String> {
+    ) -> Result<Connected> {
         let _busy = self.installing_server.lock().await;
         let host = what.host.trim();
         let known = self.server(&host.to_ascii_lowercase()).ok();
@@ -543,7 +593,8 @@ impl Engine {
         self.store.update(|s| {
             s.name = clean_name(&setup.relay.host());
             s.client = Some(ClientConfig::Loader { dir });
-            s.relays = vec![setup.relay];
+            s.relays.clear();
+            s.add_relay(setup.relay, None, true);
             if s.owner.replace(setup.owner) != Some(setup.owner) {
                 // Сервером управляет другой человек, прежние права больше не действуют.
                 s.friends.clear();
@@ -779,6 +830,9 @@ impl Engine {
 
     /// Новости отдаём, только когда окно открыто (`visible`), иначе их никто не увидит.
     pub fn view(&self, visible: bool) -> Result<View> {
+        let state = self.store.load()?;
+        let known = state.friends.iter().filter(|f| state.knows_relays(f));
+        let known: BTreeSet<_> = known.map(|f| f.id).collect();
         let State {
             name,
             client,
@@ -786,7 +840,7 @@ impl Engine {
             relays,
             only_chosen,
             ..
-        } = self.store.load()?;
+        } = state;
         let node = self.node();
         let friend_status = |id| {
             node.as_ref()
@@ -796,6 +850,7 @@ impl Engine {
         let (loaders, friends): (Vec<_>, Vec<_>) =
             friends.into_iter().partition(|f| f.loader.is_some());
         let friend_name = |id| friends.iter().find(|f| f.id == id).map(|f| f.name.clone());
+        let active = || relays.iter().filter(|r| r.retired.is_none());
         let loaders = loaders
             .into_iter()
             .filter_map(|f| {
@@ -814,6 +869,9 @@ impl Engine {
                     status,
                 })
             })
+            .collect();
+        let server_from = active()
+            .filter_map(|r| Some((r.relay.host(), friend_name(r.from?).unwrap_or_default())))
             .collect();
         let status = node.as_ref().map(|n| n.client_status());
         let counts = status.as_ref().and_then(|s| s.as_ref().ok().copied());
@@ -854,11 +912,13 @@ impl Engine {
                     id: f.id.to_string(),
                     name: f.name,
                     pending: f.pending.is_some(),
+                    knows_servers: known.contains(&f.id),
                     total: self.ledger.person(f.id),
                     status: friend_status(f.id),
                 })
                 .collect(),
-            servers: relays.iter().map(Relay::host).collect(),
+            servers: active().map(|r| r.relay.host()).collect(),
+            server_from,
             loaders,
             server_state: node.as_ref().map(|n| n.relay_state()).unwrap_or_default(),
             notices: if visible {

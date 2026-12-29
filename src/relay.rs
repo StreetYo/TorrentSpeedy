@@ -147,14 +147,27 @@ pub struct NetOptions {
     pub relay_only: bool,
 }
 
-pub async fn bind_endpoint(key: SecretKey, relays: &[Relay], opts: NetOptions) -> Result<Endpoint> {
+/// `spare`: убранные серверы. Домашними они не нужны, но без их токена не дозвониться до друга,
+/// который ещё не узнал о замене.
+pub async fn bind_endpoint(
+    key: SecretKey,
+    relays: &[Relay],
+    spare: &[Relay],
+    opts: NetOptions,
+) -> Result<Endpoint> {
     let mut b = Endpoint::builder(presets::N0)
         .secret_key(key)
         .alpns(vec![PEER_ALPN.to_vec(), INVITE_ALPN.to_vec()]);
-    if !relays.is_empty() {
-        b = b.relay_mode(RelayMode::Custom(RelayMap::from_iter(
-            relays.iter().map(Relay::config),
-        )));
+    if !relays.is_empty() || !spare.is_empty() {
+        let map = if relays.is_empty() {
+            RelayMode::Default.relay_map()
+        } else {
+            RelayMap::empty()
+        };
+        for r in relays.iter().chain(spare) {
+            map.insert(r.url.clone(), r.config().into());
+        }
+        b = b.relay_mode(RelayMode::Custom(map));
     }
     // На стенде так связь с relay идёт мимо VPN или обрывается, как у некоторых провайдеров.
     if cfg!(debug_assertions) {
@@ -309,7 +322,13 @@ pub async fn check(relay: &Relay) -> Result<()> {
         bind: Some(Ipv4Addr::UNSPECIFIED.into()),
         relay_only: false,
     };
-    let ep = bind_endpoint(SecretKey::generate(), std::slice::from_ref(relay), opts).await?;
+    let ep = bind_endpoint(
+        SecretKey::generate(),
+        std::slice::from_ref(relay),
+        &[],
+        opts,
+    )
+    .await?;
     let start = Instant::now();
     let result = loop {
         let status = ep.home_relay_status().get();

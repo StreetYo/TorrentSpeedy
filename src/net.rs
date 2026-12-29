@@ -18,7 +18,7 @@ use iroh::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
-    sync::watch,
+    sync::{Notify, watch},
     task::JoinSet,
     time::{Instant, MissedTickBehavior, interval, sleep, timeout},
 };
@@ -31,7 +31,9 @@ use crate::{
     loader::{Ask, Loader, MAX_ANSWER, MAX_ASK, Report},
     relay::Relay,
     say,
-    state::{DEFAULT_NAME, Friend, INVITE_SECRET_LEN, Offer, State, Store, clean_name, now},
+    state::{
+        DEFAULT_NAME, Friend, INVITE_SECRET_LEN, Offer, RelayCard, State, Store, clean_name, now,
+    },
     stats::{Ledger, Meter, Sum},
     t,
 };
@@ -48,6 +50,8 @@ const STREAM_OFFERS: u8 = 3;
 /// Какая раздача идёт по туннелю: номер потока и info_hash. Он и так есть у обоих, нужен для статистики.
 /// Старые версии незнакомый поток просто закрывают.
 const STREAM_LABEL: u8 = 4;
+/// Рассказ о своих relay. В ответ друг называет те, которыми пользуется сам.
+const STREAM_RELAYS: u8 = 5;
 
 const TAG_LEN: usize = 16;
 type Tag = [u8; TAG_LEN];
@@ -62,6 +66,8 @@ const REDIAL_DELAY: Duration = Duration::from_secs(3);
 const DENIED_DELAY: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_secs(2);
 const SYNC_EVERY: Duration = Duration::from_secs(10);
+/// Сколько ждать друзей перед переходом на другой сервер.
+const TELL_TIMEOUT: Duration = Duration::from_secs(4);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 /// Как часто спрашивать у сервера, что он скачал.
 const REPORT_EVERY: Duration = Duration::from_secs(3);
@@ -153,6 +159,8 @@ pub struct Node {
     dialing: Mutex<HashSet<EndpointId>>,
     /// Последний ответ каждого сервера, который качает раздачи.
     reports: Mutex<HashMap<EndpointId, Report>>,
+    /// Друг прислал другие серверы, пора подключиться заново.
+    pub relays_changed: Notify,
 }
 
 impl Node {
@@ -180,6 +188,7 @@ impl Node {
             sessions: Mutex::default(),
             dialing: Mutex::default(),
             reports: Mutex::default(),
+            relays_changed: Notify::new(),
         })
     }
 
@@ -400,10 +409,16 @@ impl Node {
             if friend(s) {
                 return Ok(true);
             }
-            if !s.redeem_invite(&secret, now()) {
+            let Some(loader) = s.redeem_invite(&secret, now()) else {
                 return Ok(false);
-            }
+            };
             s.add_friend(id, &name, None)?;
+            // Наши relay были в самом приглашении.
+            let mark = s.relays_mark();
+            s.told(id, &mark, s.relays_in_use(), now());
+            if loader {
+                s.allow_loaders(id);
+            }
             Ok(true)
         })?;
         // Ответ может и не дойти, а друг уже в списке.
@@ -474,7 +489,7 @@ impl Node {
     /// Подсказываем свои серверы сразу: так друга можно найти и без общего поиска.
     async fn connect(&self, id: EndpointId, alpn: &[u8]) -> Result<Connection> {
         let relays = self.store.load()?.relays.into_iter();
-        let relays = relays.map(|r| TransportAddr::Relay(r.url));
+        let relays = relays.map(|r| TransportAddr::Relay(r.relay.url));
         let addr = EndpointAddr::from_parts(id, relays);
         let conn = timeout(DIAL_TIMEOUT, self.endpoint.connect(addr, alpn)).await;
         Ok(conn.context(t!("нет ответа"))??)
@@ -626,7 +641,91 @@ impl Node {
             r = client_moved => r,
             r = self.sync_loop(conn, friend, ip, &traffic) => r,
             r = self.loader_loop(conn, friend) => r,
+            r = self.tell_once(conn, friend) => r,
         }
+    }
+
+    // ---- серверы друзей ----
+
+    /// При каждой встрече рассказывает другу о наших relay: он мог пропустить перемены.
+    async fn tell_once(&self, conn: &Connection, friend: &Friend) -> Result<()> {
+        // Старые версии этого рассказа не понимают и молчат.
+        let _ = self.tell_relays(conn, friend.id).await;
+        std::future::pending().await
+    }
+
+    /// Рассказывает о перемене всем, кто на связи, пока работает прежний путь.
+    pub async fn tell_everyone(&self) {
+        let all: Vec<_> = {
+            let sessions = self.sessions.lock().unwrap();
+            sessions
+                .iter()
+                .map(|(id, s)| (*id, s.conn.clone()))
+                .collect()
+        };
+        let mut tasks = JoinSet::new();
+        for (id, conn) in all {
+            let (Ok(ask), store) = (self.card_for(id), self.store.clone()) else {
+                continue;
+            };
+            tasks.spawn(async move { ask_card(&conn, &store, id, ask).await });
+        }
+        let _ = timeout(TELL_TIMEOUT, tasks.join_all()).await;
+    }
+
+    /// Отпечаток набора relay и рассказ о нём.
+    fn card_for(&self, id: EndpointId) -> Result<(String, Vec<u8>)> {
+        let state = self.store.load()?;
+        let friend = state.friend(id).context(t!("такого друга нет"))?;
+        // Серверу, который качает раздачи, relay задают при установке.
+        ensure!(
+            friend.loader.is_none() && self.loader().is_none(),
+            t!("такого друга нет")
+        );
+        let card = serde_json::to_vec(&state.card_for(friend))?;
+        Ok((state.relays_mark(), card))
+    }
+
+    async fn tell_relays(&self, conn: &Connection, id: EndpointId) -> Result<()> {
+        let ask = self.card_for(id)?;
+        timeout(STEP_TIMEOUT, ask_card(conn, &self.store, id, ask)).await?
+    }
+
+    async fn hear_relays(
+        &self,
+        id: EndpointId,
+        mut send: SendStream,
+        mut recv: RecvStream,
+    ) -> Result<()> {
+        ensure!(self.loader().is_none(), t!("это не сервер"));
+        let card = timeout(STEP_TIMEOUT, recv.read_to_end(MAX_CARD)).await??;
+        let card: RelayCard = serde_json::from_slice(&card)?;
+        let denied = self.relay_state() == RelayState::Denied;
+        // Обычно ничего не меняется, тогда и файл не переписываем.
+        let mut state = self.store.load()?;
+        let before = state.relays.clone();
+        let mut news = state.take_card(id, &card, denied);
+        if state.relays != before {
+            (news, state) = self
+                .store
+                .update(|s| Ok((s.take_card(id, &card, denied), s.clone())))?;
+        }
+        let name = state.friend(id).map(|f| f.name.clone()).unwrap_or_default();
+        for host in &news.added {
+            self.notice(t!("{name}: подключён его сервер {host}", name, host));
+        }
+        for host in &news.removed {
+            self.notice(t!("{name}: сервер {host} больше не работает", name, host));
+        }
+        send.write_all(&serde_json::to_vec(&state.relays_in_use())?)
+            .await?;
+        send.finish()?;
+        if news.changed {
+            // Ответ должен успеть дойти до переподключения.
+            let _ = timeout(TELL_TIMEOUT, send.stopped()).await;
+            self.relays_changed.notify_one();
+        }
+        Ok(())
     }
 
     async fn watch_friend(&self, friend: &Friend) -> Result<()> {
@@ -673,6 +772,7 @@ impl Node {
                     STREAM_SYNC => node.answer_sync(send, recv).await,
                     STREAM_LOADER => node.answer_loader(id, send, recv).await,
                     STREAM_OFFERS => node.answer_offers(id, send).await,
+                    STREAM_RELAYS => node.hear_relays(id, send, recv).await,
                     _ => Ok(()),
                 };
             });
@@ -1043,6 +1143,26 @@ impl Node {
         };
         self.tell_loader(id, &ask).await
     }
+}
+
+/// Рассказ о нескольких серверах занимает меньше килобайта.
+const MAX_CARD: usize = 16 * 1024;
+
+async fn ask_card(
+    conn: &Connection,
+    store: &Store,
+    id: EndpointId,
+    (mark, card): (String, Vec<u8>),
+) -> Result<()> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(&[STREAM_RELAYS]).await?;
+    send.write_all(&card).await?;
+    send.finish()?;
+    let using: BTreeSet<String> = serde_json::from_slice(&recv.read_to_end(MAX_CARD).await?)?;
+    if store.load()?.told(id, &mark, using.clone(), now()) {
+        store.update(|s| Ok(s.told(id, &mark, using, now())))?;
+    }
+    Ok(())
 }
 
 fn tag_all(nonce: &[u8; 32], hashes: &BTreeSet<String>) -> HashMap<Tag, String> {
@@ -1528,12 +1648,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn friends_learn_about_new_relay_before_we_move() {
+        let lookup = MemoryLookup::new();
+        let (port, _) = echo().await;
+        let (a, b) = (endpoint(&lookup).await, endpoint(&lookup).await);
+        let (a_id, b_id, sa, sb) = (a.id(), b.id(), store(&a), store(&b));
+        sa.update(|s| s.add_friend(b_id, "b", None)).unwrap();
+        sb.update(|s| s.add_friend(a_id, "a", None)).unwrap();
+        let (na, nb) = (node(a, &sa, port), node(b, &sb, port));
+        // Первый рассказ проходит сам, как только друзья встретились.
+        let empty = State::default().relays_mark();
+        until(&sa, |s| s.friend(b_id).is_some_and(|f| f.told == empty)).await;
+
+        let relay = Relay::create("relay.example.org").unwrap();
+        sa.update(|s| Ok(s.add_relay(relay.clone(), None, true)))
+            .unwrap();
+        na.tell_everyone().await;
+        let (mine, his) = (sa.load().unwrap(), sb.load().unwrap());
+        assert_eq!(his.active_relays(), [relay]);
+        assert_eq!(his.relays[0].from, Some(a_id));
+        assert_eq!(mine.friend(b_id).unwrap().told, mine.relays_mark());
+        assert_eq!(mine.friend(b_id).unwrap().relays, mine.relays_in_use());
+        timeout(STEP_TIMEOUT, nb.relays_changed.notified())
+            .await
+            .expect("друг не переподключается");
+        assert_eq!(nb.take_notices().len(), 1);
+    }
+
+    #[tokio::test]
     async fn invite_then_sync_then_tunnel() {
         let lookup = MemoryLookup::new();
         let (port, _) = echo().await;
         let (a, b) = (endpoint(&lookup).await, endpoint(&lookup).await);
         let (a_id, b_id, sa, sb) = (a.id(), b.id(), store(&a), store(&b));
-        let code = sa.update(|s| s.create_invite(a_id, 60, now())).unwrap();
+        let code = sa
+            .update(|s| s.create_invite(a_id, 60, now(), false))
+            .unwrap();
         let code = InviteCode::decode(&code).unwrap();
         sb.update(|s| s.add_friend(code.id, "a", Some(code.secret)))
             .unwrap();
@@ -1542,8 +1692,9 @@ mod tests {
         until(&sa, |s| s.friend(b_id).is_some()).await;
         until(&sb, |s| s.friend(a_id).is_some_and(|f| f.pending.is_none())).await;
         assert!(
-            !sa.update(|s| Ok(s.redeem_invite(&code.secret, now())))
+            sa.update(|s| Ok(s.redeem_invite(&code.secret, now())))
                 .unwrap()
+                .is_none()
         );
 
         let conn = timeout(Duration::from_secs(30), async {

@@ -302,6 +302,12 @@ function loaderText(l) {
     : jobs.length ? count(jobs.length, "Скачана {n} раздача|Скачано {n} раздачи|Скачано {n} раздач") : tr("Готов качать")) + free];
 }
 
+/** Чей это сервер, если он пришёл от друга. Друга могли уже удалить. */
+function ownerText(host) {
+  const name = view.server_from[host];
+  return name === undefined ? "" : name ? tr("Сервер друга: {name}", { name }) : tr("Сервер друга, которого уже нет в списке");
+}
+
 /** Связь с друзьями и загрузка торрентов: для пользователя это один сервер. */
 function serverText(host) {
   const l = loaderOf(host);
@@ -311,9 +317,10 @@ function serverText(host) {
     fallback: ["bad", tr("Связь через него не работает, пока заменяют общие серверы")],
     denied: ["bad", tr("Не пускает, попросите новый код")],
   };
+  const from = l ? "" : ownerText(host);
   const [state, link] = !relay ? ["", ""] : !view.running ? ["", tr("Проверю, когда включите")]
     : states[view.server_state] ?? ["wait", tr("Подключаюсь")];
-  if (!l) return [state, link];
+  if (!l) return [state, lines(from, link)];
   const [loader, text] = loaderText(l);
   const worst = ["bad", "wait", ""].find((s) => s === loader || (relay && s === state)) ?? "ok";
   return [worst, view.running ? lines(link, text) : text];
@@ -584,8 +591,12 @@ for (const d of document.querySelectorAll("dialog")) {
   for (const b of d.querySelectorAll("[data-close]")) b.onclick = () => d.close();
 }
 
+const newInvite = async () => ($("invite-code").value = await invoke("invite", { loader: $("invite-loader").checked }));
+$("invite-loader").onchange = (e) => run(e.currentTarget, "invite-error", newInvite);
 $("open-invite").onclick = (e) => run(e.currentTarget, null, async () => {
-  $("invite-code").value = await invoke("invite");
+  $("invite-loader").checked = false;
+  $("invite-loader-field").hidden = !ownLoaders().length;
+  await newInvite();
   $("invite-error").textContent = "";
   $("invite").showModal();
   $("invite-copy").focus();
@@ -673,7 +684,9 @@ function drawServer() {
   const l = loaderOf(server);
   const relay = view.servers.includes(server);
   const removing = $("server-remove").textContent !== tr("Удалить");
-  $("server-text").textContent = lines(serverLink, l ? loaderText(l)[1] : tr("Сам раздачи не качает"),
+  const foreign = server in view.server_from; // чужим сервером распоряжается его владелец
+  $("server-text").textContent = lines(ownerText(server), serverLink,
+    l ? loaderText(l)[1] : !foreign && tr("Сам раздачи не качает"),
     l && !l.applied && l.from === null && tr("Изменения вступят в силу, когда сервер будет на связи."));
   // Свои раздачи видны на главном экране, здесь только остальные.
   const listed = new Set((torrents?.list ?? []).map((t) => t.hash));
@@ -687,10 +700,19 @@ function drawServer() {
     if (!button.dataset.sure) button.textContent = tr("Убрать");
     button.onclick = () => unload(button, l, j.hash);
   });
-  $("server-loader").hidden = removing || !relay || Boolean(l);
-  $("server-copy").hidden = removing || !relay;
-  $("server-note").hidden = !relay;
+  $("server-loader").hidden = removing || !relay || foreign || Boolean(l);
+  $("server-copy").hidden = removing || !relay || foreign;
+  $("server-note").hidden = !relay || foreign;
+  $("server-note").textContent = whoKnows();
   $("server-remove").hidden = !relay;
+}
+
+/** Знают ли друзья о наших серверах. Код нужен, только если сами они узнать не могут. */
+function whoKnows() {
+  const late = view.friends.filter((f) => !f.pending && !f.knows_servers).map((f) => f.name);
+  return late.length
+    ? tr("Ещё не знают о сервере: {names}. Узнают сами, когда будут на связи и с новой версией программы. Если ждать не хочется, отправьте код сервера.", { names: late.join(", ") })
+    : tr("Друзьям отправлять ничего не нужно: их программы узнают о сервере сами.");
 }
 
 const copyServer = async (host) => copy(await invoke("server_code", { host }), tr("Код сервера скопирован"));
@@ -795,13 +817,22 @@ $("install-trust").onclick = (e) => lookAtServer(e.currentTarget);
 
 const lookAtServer = (button) => work(button, "install-form", tr("Смотрю, что уже есть на сервере…"), false, async () => {
   found = await invoke("look_at_server", sshAccess());
+  if (!found) return openSetupPart(false);
   // Работающий сервер, к которому просили добавить загрузку: спрашивать не о чем.
-  if (!found || (wanted === found.host && found.running && found.loader === "none")) openSetupPart(false);
-  else openFound();
+  if (wanted === found.host && canAdd()) return addLoader();
+  openFound();
 });
 
+const canAdd = () => found.running && found.loader === "none" && Boolean(found.email);
+/** Связь на сервере уже настроена, она не прервётся: добавляется только загрузка торрентов. */
+async function addLoader() {
+  $("install-long").hidden = false;
+  const what = { host: found.host, email: found.email, loader: true, again: false };
+  await installed(await invoke("install_server", { ...sshAccess(), what, progress: progress() }));
+}
+
 const LOADER_TEXT = {
-  none: "Загрузка торрентов на нём не включена, её можно добавить потом.",
+  none: "",
   stopped: "Загрузка торрентов установлена, но не работает. Её исправит переустановка.",
   mine: "Загрузка торрентов тоже подключится.",
   other: "",
@@ -810,8 +841,10 @@ function openFound() {
   const { host, running, loader } = found;
   $("found-host").textContent = host;
   $("found-text").textContent = running
-    ? `${tr("Можно просто подключить его, на сервере ничего не изменится.")} ${tr(LOADER_TEXT[loader])}`.trim()
+    ? `${tr("Можно просто подключить его, переустанавливать не нужно.")} ${tr(LOADER_TEXT[loader])}`.trim()
     : tr("Но сейчас он не работает. Переустановите его: коды, которые вы отправили друзьям, останутся рабочими.");
+  $("found-add-field").hidden = !canAdd();
+  $("found-add").checked = canAdd();
   $("found-take").checked = false;
   $("found-loader").hidden = !running || loader !== "other";
   $("found-connect").hidden = !running;
@@ -821,6 +854,7 @@ function openFound() {
 $("found-again").onclick = () => openSetupPart(true);
 
 $("found-connect").onclick = (e) => work(e.currentTarget, "install-found", tr("Подключаюсь к серверу…"), false, async () => {
+  if ($("found-add").checked) return addLoader();
   const args = { ...sshAccess(), takeLoader: $("found-take").checked, progress: progress() };
   await installed(await invoke("connect_server", args));
 });
@@ -830,7 +864,7 @@ function openSetupPart(reinstall) {
   again = reinstall;
   $("ssh-host").value = found?.host ?? wanted ?? $("ssh-host").value;
   $("ssh-email").value = found?.email || $("ssh-email").value;
-  $("ssh-loader").checked = Boolean(wanted) || (found?.loader ?? "none") !== "none";
+  $("ssh-loader").checked = Boolean(wanted) || found?.loader !== "none";
   $("install-go").textContent = again ? tr("Переустановить") : tr("Установить");
   drawPlan();
   installPart("install-setup");
@@ -859,15 +893,17 @@ $("install-setup").onsubmit = (e) => work(submitter(e), "install-setup", tr("П�
   await installed(await invoke("install_server", { ...sshAccess(), what, progress: progress() }));
 });
 
-async function installed(host) {
+async function installed({ host, problem }) {
   server = host;
   forgetPassword();
   $("install-host").textContent = server;
   await refresh();
+  $("install-friends").textContent = whoKnows();
   $("install-access").hidden = !ownLoaders().some((l) => l.host === server);
+  $("install-problem").textContent = problem
+    ? tr("Загрузка торрентов не включилась: {problem}. Связь с друзьями работает, а загрузку можно включить потом: нажмите на сервер на главном экране.", { problem }) : "";
   installPart("install-done");
 }
-$("install-copy").onclick = (e) => run(e.currentTarget, null, () => copyServer(server));
 
 // ---- настройки ----
 

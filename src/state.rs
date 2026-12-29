@@ -21,6 +21,11 @@ pub type InviteSecret = [u8; INVITE_SECRET_LEN];
 const INVITE_PREFIX: &str = "TS2-";
 const INVITE_HEAD: usize = 32 + INVITE_SECRET_LEN + 8;
 const MAX_INVITE_RELAYS: usize = 4;
+/// Больше стольких relay от друзей не берём.
+const MAX_RELAYS: usize = 12;
+/// Сколько ждать друзей, которые не появляются в сети.
+const OUTDATED: &str = "?";
+const KEEP_RETIRED: u64 = 30 * 24 * 60 * 60;
 const MAX_NAME_CHARS: usize = 32;
 /// Сколько серверов может открыть нам один друг.
 const MAX_OFFERS: usize = 4;
@@ -84,6 +89,54 @@ pub struct Friend {
     /// Это не человек, а сервер, который качает раздачи.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loader: Option<LoaderAccess>,
+    /// Адреса relay, которыми друг пользуется, по его последнему ответу.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub relays: BTreeSet<String>,
+    /// О каком наборе наших relay друг уже знает, см. `State::relays_mark`.
+    /// Пусто у тех, кого добавили до 0.9.0: что они знают, неизвестно.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub told: String,
+}
+
+/// Relay в нашем списке и откуда он взялся.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnownRelay {
+    #[serde(flatten)]
+    pub relay: Relay,
+    /// Друг, от которого он пришёл. Такой дальше сами не передаём: это чужой сервер.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<EndpointId>,
+    /// Точно наш: подключён из этой программы по SSH.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mine: bool,
+    /// Когда его убрали. Остаётся запасным путём, пока о замене не узнают все друзья.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retired: Option<u64>,
+}
+
+/// Что рассказываем другу о своих relay.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct RelayCard {
+    /// Чем он может пользоваться.
+    share: Vec<SharedRelay>,
+    /// Адреса всех, на которых мы сидим. Чего здесь нет, тем больше не пользуемся.
+    using: BTreeSet<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct SharedRelay {
+    #[serde(flatten)]
+    relay: Relay,
+    mine: bool,
+}
+
+/// Что изменилось после рассказа друга.
+#[derive(Debug, Default, PartialEq)]
+pub struct RelayNews {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    /// Пора подключиться заново: список или токен стал другим.
+    pub changed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -107,6 +160,9 @@ pub struct Offer {
 struct Invite {
     secret_hash: String,
     expires: u64,
+    /// Сразу разрешить другу качать через наши серверы.
+    #[serde(default)]
+    loader: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -123,7 +179,10 @@ pub struct State {
     #[serde(default)]
     invites: Vec<Invite>,
     #[serde(default)]
-    pub relays: Vec<Relay>,
+    pub relays: Vec<KnownRelay>,
+    /// Адреса relay, которые пользователь убрал: от друзей их обратно не берём.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub refused: BTreeSet<String>,
     /// Код языка. Пусто у тех, кто ставил программу, пока она была только на русском.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
@@ -211,6 +270,8 @@ impl State {
             slot,
             pending,
             loader,
+            relays: BTreeSet::new(),
+            told: String::new(),
         });
         Ok(())
     }
@@ -346,10 +407,178 @@ impl State {
         }
     }
 
-    pub fn add_relay(&mut self, relay: Relay) {
-        self.relays.retain(|r| r.url != relay.url);
-        self.relays.push(relay);
+    // ---- relay ----
+
+    /// Relay, которыми пользуемся сейчас.
+    pub fn active_relays(&self) -> Vec<Relay> {
+        let active = self.relays.iter().filter(|r| r.retired.is_none());
+        active.map(|r| r.relay.clone()).collect()
     }
+
+    /// Убранные, которые ещё нужны, чтобы дозвониться до друзей.
+    pub fn retired_relays(&self) -> Vec<Relay> {
+        let retired = self.relays.iter().filter(|r| r.retired.is_some());
+        retired.map(|r| r.relay.clone()).collect()
+    }
+
+    /// Добавляет relay по воле пользователя. `true`: такого ещё не было.
+    pub fn add_relay(&mut self, relay: Relay, from: Option<EndpointId>, mine: bool) -> bool {
+        self.refused.remove(relay.url.as_str());
+        if let Some(r) = self.relays.iter_mut().find(|r| r.relay == relay) {
+            r.mine |= mine;
+            return r.retired.take().is_some();
+        }
+        // Приглашение не должно подменять токен нашего собственного сервера.
+        let taken = |r: &KnownRelay| r.relay.url == relay.url && r.mine && r.retired.is_none();
+        if from.is_some() && self.relays.iter().any(taken) {
+            return false;
+        }
+        self.relays.retain(|r| r.relay.url != relay.url);
+        self.relays.push(KnownRelay {
+            relay,
+            from,
+            mine,
+            retired: None,
+        });
+        self.relays_moved();
+        true
+    }
+
+    /// Набор relay стал другим: теперь точно известно, что друзья о нём ещё не знают.
+    fn relays_moved(&mut self) {
+        for f in self.friends.iter_mut().filter(|f| f.told.is_empty()) {
+            f.told = OUTDATED.into();
+        }
+    }
+
+    /// Знает ли друг о наших нынешних relay. Про старых друзей без сведений считаем, что знает.
+    pub fn knows_relays(&self, friend: &Friend) -> bool {
+        friend.told.is_empty() || friend.told == self.relays_mark()
+    }
+
+    /// Убирает relay. Свой остаётся запасным путём, пока о замене не узнают все друзья.
+    pub fn remove_relay(&mut self, host: &str, now: u64) {
+        let fits = |r: &KnownRelay| r.relay.host() == host && r.retired.is_none();
+        // У друзей он ещё есть, и кто-то из них мог бы предложить его обратно.
+        for r in self.relays.iter().filter(|r| fits(r)) {
+            self.refused.insert(r.relay.url.to_string());
+        }
+        self.relays.retain(|r| !fits(r) || r.from.is_none());
+        for r in self.relays.iter_mut().filter(|r| fits(r)) {
+            r.retired = Some(now);
+        }
+        self.relays_moved();
+        self.forget_retired(now);
+    }
+
+    /// Убирает запасные relay, когда они уже никому не нужны.
+    pub fn forget_retired(&mut self, now: u64) -> bool {
+        let mark = self.relays_mark();
+        let waiting = |f: &Friend| f.loader.is_none() && f.pending.is_none() && f.told != mark;
+        let needed = self.friends.iter().any(waiting);
+        let before = self.relays.len();
+        self.relays.retain(|r| {
+            let fresh = |at: u64| needed && now < at + KEEP_RETIRED;
+            r.retired.is_none_or(fresh)
+        });
+        self.relays.len() != before
+    }
+
+    /// Отпечаток нынешнего набора relay: по нему видно, знает ли о нём друг.
+    pub fn relays_mark(&self) -> String {
+        let mut all: Vec<_> = self.active_relays().iter().map(Relay::to_bytes).collect();
+        all.sort();
+        blake3::hash(&all.concat()).to_hex()[..16].to_string()
+    }
+
+    pub fn relays_in_use(&self) -> BTreeSet<String> {
+        let active = self.active_relays();
+        active.iter().map(|r| r.url.to_string()).collect()
+    }
+
+    /// Наши relay и те чужие, которые у друга уже есть: так до него дойдёт новый токен.
+    pub fn card_for(&self, friend: &Friend) -> RelayCard {
+        let loader_on = |host: &str| {
+            let mut loaders = self.friends.iter().filter_map(|f| f.loader.as_ref());
+            loaders.any(|l| l.from.is_none() && l.host == host)
+        };
+        let active = self.relays.iter().filter(|r| r.retired.is_none());
+        let share = active
+            .filter(|r| r.from != Some(friend.id))
+            .filter(|r| r.from.is_none() || friend.relays.contains(r.relay.url.as_str()))
+            .take(MAX_INVITE_RELAYS)
+            .map(|r| SharedRelay {
+                relay: r.relay.clone(),
+                mine: r.from.is_none() && (r.mine || loader_on(&r.relay.host())),
+            });
+        RelayCard {
+            share: share.collect(),
+            using: self.relays_in_use(),
+        }
+    }
+
+    /// Приводит relay, полученные от друга, к его рассказу.
+    /// `denied`: нынешний токен relay не принимает, значит, верить ему незачем.
+    pub fn take_card(&mut self, from: EndpointId, card: &RelayCard, denied: bool) -> RelayNews {
+        let mut news = RelayNews::default();
+        for SharedRelay { relay, mine } in card.share.iter().take(MAX_INVITE_RELAYS) {
+            let room = self.relays.len() < MAX_RELAYS;
+            let url = relay.url.to_string();
+            // Чужой рассказ проверяем так же строго, как код.
+            let Ok(relay) = Relay::from_bytes(&relay.to_bytes()) else {
+                continue;
+            };
+            let open = relay.url.scheme() != "https" && !cfg!(debug_assertions);
+            if open || self.refused.contains(&url) {
+                continue;
+            }
+            match self.relays.iter_mut().find(|r| r.relay.url == relay.url) {
+                None if room => {
+                    news.added.push(relay.host());
+                    news.changed = true;
+                    self.relays.push(KnownRelay {
+                        relay,
+                        from: Some(from),
+                        mine: false,
+                        retired: None,
+                    });
+                }
+                None => {}
+                Some(r) if r.relay == relay => {
+                    // Раньше программа не запоминала, чей это сервер.
+                    if *mine && !r.mine && r.from.is_none() {
+                        r.from = Some(from);
+                    }
+                }
+                Some(r) if r.from == Some(from) || (denied && !r.mine) => {
+                    (r.relay, r.from) = (relay, Some(from));
+                    news.changed = true;
+                }
+                Some(_) => {}
+            }
+        }
+        self.relays.retain(|r| {
+            let gone = r.from == Some(from) && !card.using.contains(r.relay.url.as_str());
+            if gone {
+                news.removed.push(r.relay.host());
+                news.changed = true;
+            }
+            !gone
+        });
+        news
+    }
+
+    /// Друг выслушал рассказ о наборе `mark` и ответил, чем пользуется сам.
+    pub fn told(&mut self, id: EndpointId, mark: &str, using: BTreeSet<String>, now: u64) -> bool {
+        let Some(f) = self.friends.iter_mut().find(|f| f.id == id) else {
+            return false;
+        };
+        let changed = f.told != mark || f.relays != using;
+        (f.told, f.relays) = (mark.into(), using);
+        self.forget_retired(now) || changed
+    }
+
+    // ---- приглашения ----
 
     /// Принимает приглашение: запоминает друга и его relay. `true`: появился новый relay.
     pub fn join(&mut self, code: InviteCode, me: EndpointId, name: &str, now: u64) -> Result<bool> {
@@ -363,8 +592,7 @@ impl State {
         self.add_friend(code.id, name, Some(code.secret))?;
         let mut added = false;
         for relay in code.relays {
-            added |= !self.relays.contains(&relay);
-            self.add_relay(relay);
+            added |= self.add_relay(relay, Some(code.id), false);
         }
         Ok(added)
     }
@@ -385,7 +613,14 @@ impl State {
         Some(gone)
     }
 
-    pub fn create_invite(&mut self, me: EndpointId, ttl_secs: u64, now: u64) -> Result<String> {
+    /// `loader`: сразу разрешить другу качать через наши серверы.
+    pub fn create_invite(
+        &mut self,
+        me: EndpointId,
+        ttl_secs: u64,
+        now: u64,
+        loader: bool,
+    ) -> Result<String> {
         let mut secret = InviteSecret::default();
         getrandom::fill(&mut secret)
             .map_err(|e| anyhow::anyhow!(t!("нет случайных чисел: {e}", e)))?;
@@ -394,6 +629,7 @@ impl State {
         self.invites.push(Invite {
             secret_hash: hash_secret(&secret),
             expires,
+            loader,
         });
         Ok(InviteCode {
             id: me,
@@ -401,25 +637,29 @@ impl State {
             expires,
             // Без токена друг не сможет связаться с тем, кто сидит на своём relay.
             relays: self
-                .relays
-                .iter()
+                .active_relays()
+                .into_iter()
                 .take(MAX_INVITE_RELAYS)
-                .cloned()
                 .collect(),
         }
         .encode())
     }
 
     /// Гасит приглашение. Второй раз тот же секрет не сработает.
-    pub fn redeem_invite(&mut self, secret: &InviteSecret, now: u64) -> bool {
+    /// Возвращает, можно ли гостю сразу качать через наши серверы. `None`: приглашение не действует.
+    pub fn redeem_invite(&mut self, secret: &InviteSecret, now: u64) -> Option<bool> {
         self.invites.retain(|i| i.expires > now);
         let hash = hash_secret(secret);
-        match self.invites.iter().position(|i| i.secret_hash == hash) {
-            Some(i) => {
-                self.invites.remove(i);
-                true
+        let i = self.invites.iter().position(|i| i.secret_hash == hash)?;
+        Some(self.invites.remove(i).loader)
+    }
+
+    /// Пускает друга ко всем нашим серверам, которые качают раздачи.
+    pub fn allow_loaders(&mut self, friend: EndpointId) {
+        for own in self.friends.iter_mut().filter_map(|f| f.loader.as_mut()) {
+            if own.from.is_none() {
+                own.allowed.insert(friend);
             }
-            None => false,
         }
     }
 }
@@ -610,26 +850,27 @@ mod tests {
     fn invite_works_once() {
         let mut s = State::default();
         let me = SecretKey::generate().public();
-        let code = InviteCode::decode(&s.create_invite(me, 60, 1000).unwrap()).unwrap();
+        let code = InviteCode::decode(&s.create_invite(me, 60, 1000, false).unwrap()).unwrap();
         assert_eq!(code.id, me);
-        assert!(!s.redeem_invite(&[0; INVITE_SECRET_LEN], 1001));
-        assert!(s.redeem_invite(&code.secret, 1001));
-        assert!(!s.redeem_invite(&code.secret, 1001));
+        assert_eq!(s.redeem_invite(&[0; INVITE_SECRET_LEN], 1001), None);
+        assert_eq!(s.redeem_invite(&code.secret, 1001), Some(false));
+        assert_eq!(s.redeem_invite(&code.secret, 1001), None);
     }
 
     #[test]
     fn invite_expires() {
         let mut s = State::default();
         let code = s
-            .create_invite(SecretKey::generate().public(), 60, 1000)
+            .create_invite(SecretKey::generate().public(), 60, 1000, false)
             .unwrap();
-        assert!(!s.redeem_invite(&InviteCode::decode(&code).unwrap().secret, 1060));
+        let secret = InviteCode::decode(&code).unwrap().secret;
+        assert_eq!(s.redeem_invite(&secret, 1060), None);
     }
 
     #[test]
     fn damaged_code_is_rejected() {
         let code = State::default()
-            .create_invite(SecretKey::generate().public(), 60, 0)
+            .create_invite(SecretKey::generate().public(), 60, 0, false)
             .unwrap();
         assert!(InviteCode::decode(&code[..code.len() - 8]).is_err());
         let swapped = if code.as_bytes()[10] == b'A' {
@@ -644,16 +885,183 @@ mod tests {
         assert!(InviteCode::decode(&code.to_lowercase()).is_ok());
     }
 
+    fn relay(host: &str) -> Relay {
+        Relay::create(host).unwrap()
+    }
+
+    /// Рассказ о relay, как он дойдёт до друга.
+    fn card(from: &State, to: EndpointId) -> RelayCard {
+        let card = from.card_for(from.friend(to).unwrap());
+        serde_json::from_slice(&serde_json::to_vec(&card).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn friends_follow_our_relays_but_do_not_pass_them_on() {
+        let [me, alex, kate] = people();
+        let (old, new) = (relay("old.example.org"), relay("new.example.org"));
+        let [mut mine, mut his, mut hers] = std::array::from_fn(|_| State::default());
+        mine.add_friend(alex, "Alex", None).unwrap();
+        his.add_friend(me, "Me", None).unwrap();
+        his.add_friend(kate, "Kate", None).unwrap();
+        hers.add_friend(alex, "Alex", None).unwrap();
+
+        assert!(mine.add_relay(old.clone(), None, true));
+        let news = his.take_card(me, &card(&mine, alex), false);
+        assert_eq!((news.added, news.changed), (vec![old.host()], true));
+        assert!(!his.take_card(me, &card(&mine, alex), false).changed);
+        // Чужой сервер друг своим друзьям сам не раздаёт, но и не скрывает, что сидит на нём.
+        assert_eq!(
+            hers.take_card(alex, &card(&his, kate), false),
+            RelayNews::default()
+        );
+        // А если другу его уже дали приглашением, до него дойдёт и новый токен.
+        hers.add_relay(old.clone(), Some(alex), false);
+        his.told(kate, "", hers.relays_in_use(), 1);
+        let fresh = Relay {
+            token: relay("x.example.org").token,
+            ..old.clone()
+        };
+        mine.add_relay(fresh.clone(), None, true);
+        assert!(his.take_card(me, &card(&mine, alex), false).changed);
+        assert!(hers.take_card(alex, &card(&his, kate), false).changed);
+        assert_eq!(
+            (his.active_relays(), hers.active_relays()),
+            (vec![fresh.clone()], vec![fresh])
+        );
+
+        // Сменили сервер: старый у друга пропадает, новый появляется.
+        mine.add_relay(new.clone(), None, true);
+        mine.remove_relay(&old.host(), 1);
+        let news = his.take_card(me, &card(&mine, alex), false);
+        assert_eq!(
+            (news.added, news.removed),
+            (vec![new.host()], vec![old.host()])
+        );
+        assert!(hers.take_card(alex, &card(&his, kate), false).changed);
+        assert!(hers.active_relays().is_empty());
+
+        // Убрал его сам: больше не навязываем, пока не добавит руками.
+        his.remove_relay(&new.host(), 1);
+        assert!(!his.take_card(me, &card(&mine, alex), false).changed);
+        assert!(his.active_relays().is_empty());
+        his.add_relay(new.clone(), None, false);
+        assert_eq!(his.active_relays(), [new]);
+    }
+
+    #[test]
+    fn friend_cannot_replace_our_own_relay() {
+        let [me, alex] = people();
+        let mine = relay("a.example.org");
+        let theirs = Relay {
+            token: relay("b.example.org").token,
+            ..mine.clone()
+        };
+        let [mut s, mut his] = std::array::from_fn(|_| State::default());
+        his.add_friend(me, "Me", None).unwrap();
+        his.add_relay(theirs.clone(), None, true);
+        s.add_relay(mine.clone(), None, true);
+        for denied in [false, true] {
+            assert!(!s.take_card(alex, &card(&his, me), denied).changed);
+        }
+        assert!(!s.add_relay(theirs.clone(), Some(alex), false));
+        assert_eq!(s.active_relays(), std::slice::from_ref(&mine));
+
+        let old_version = |relay: &Relay| State {
+            relays: serde_json::from_value(serde_json::json!([relay])).unwrap(),
+            ..Default::default()
+        };
+        // Прежние версии не помнили, чей это сервер. Токен меняем, только если старый не подходит.
+        let mut s = old_version(&mine);
+        assert!(!s.take_card(alex, &card(&his, me), false).changed);
+        assert!(s.take_card(alex, &card(&his, me), true).changed);
+        assert_eq!(
+            (s.relays[0].from, s.active_relays()),
+            (Some(alex), vec![theirs.clone()])
+        );
+        let mut s = old_version(&theirs);
+        assert!(!s.take_card(alex, &card(&his, me), false).changed);
+        assert_eq!(s.relays[0].from, Some(alex));
+    }
+
+    #[test]
+    fn removed_relay_waits_for_friends() {
+        let [alex, kate] = people();
+        let (old, new) = (relay("old.example.org"), relay("new.example.org"));
+        let mut s = State::default();
+        s.add_relay(old.clone(), None, true);
+        s.add_friend(alex, "Alex", None).unwrap();
+        s.add_friend(kate, "Kate", None).unwrap();
+        s.add_relay(new.clone(), None, true);
+        s.remove_relay(&old.host(), 1000);
+        assert_eq!(
+            (s.active_relays(), s.retired_relays()),
+            (vec![new.clone()], vec![old.clone()])
+        );
+        // В приглашение и в рассказ убранный сервер не попадает.
+        assert_eq!(s.relays_in_use(), BTreeSet::from([new.url.to_string()]));
+        let mark = s.relays_mark();
+        assert!(!s.knows_relays(s.friend(alex).unwrap()));
+        assert!(s.told(alex, &mark, s.relays_in_use(), 1001));
+        assert!(
+            !s.told(alex, &mark, s.relays_in_use(), 1001),
+            "записывать нечего"
+        );
+        assert_eq!(s.retired_relays().len(), 1, "Kate ещё не знает");
+        let knows = |id| s.knows_relays(s.friend(id).unwrap());
+        assert_eq!((knows(alex), knows(kate)), (true, false));
+        let mut late = s.clone();
+        assert!(s.told(kate, &mark, BTreeSet::new(), 1002));
+        assert!(s.retired_relays().is_empty());
+        assert!(late.forget_retired(1000 + KEEP_RETIRED));
+
+        // Без друзей ждать некого.
+        let mut alone = State::default();
+        alone.add_relay(old.clone(), None, true);
+        alone.remove_relay(&old.host(), 1);
+        assert!(alone.relays.is_empty());
+    }
+
+    #[test]
+    fn invite_can_open_our_loaders() {
+        let [me, server, theirs, alex, kate] = people();
+        let mut s = State::default();
+        s.add_own_loader(server, "a.org").unwrap();
+        s.take_offers(
+            kate,
+            me,
+            &[Offer {
+                id: theirs,
+                host: "b.org".into(),
+            }],
+        )
+        .unwrap();
+        let code = s.create_invite(me, 60, 1000, true).unwrap();
+        let secret = InviteCode::decode(&code).unwrap().secret;
+        assert_eq!(s.redeem_invite(&secret, 1001), Some(true));
+        s.add_friend(alex, "Alex", None).unwrap();
+        s.allow_loaders(alex);
+        assert_eq!(s.wanted_members(server).unwrap()[0].id, alex);
+        assert!(
+            s.friend(theirs)
+                .unwrap()
+                .loader
+                .as_ref()
+                .unwrap()
+                .allowed
+                .is_empty()
+        );
+    }
+
     #[test]
     fn invite_carries_relay_and_is_found_in_message() {
         let relay = Relay::create("myrelay.duckdns.org").unwrap();
         let mut host = State::default();
-        host.add_relay(relay.clone());
+        host.add_relay(relay.clone(), None, true);
         let (me, friend) = (
             SecretKey::generate().public(),
             SecretKey::generate().public(),
         );
-        let code = host.create_invite(me, 60, 1000).unwrap();
+        let code = host.create_invite(me, 60, 1000, false).unwrap();
         let text = format!("Привет! Вот код:\n{code}\nПока");
 
         let mut guest = State::default();
@@ -662,7 +1070,8 @@ mod tests {
         assert!(join(friend, 1060).is_err(), "просрочено");
         assert!(join(friend, 1001).unwrap(), "relay новый");
         assert!(!join(friend, 1001).unwrap(), "relay уже есть");
-        assert_eq!(guest.relays, [relay]);
+        assert_eq!(guest.active_relays(), [relay]);
+        assert_eq!(guest.relays[0].from, Some(me));
         guest.friends[0].pending = None;
         assert!(
             guest

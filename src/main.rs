@@ -156,7 +156,7 @@ async fn main() -> Result<()> {
             println!("Сохранено. Если программа запущена, перезапустите её.");
         }
         Command::Invite { minutes } => {
-            let code = engine.invite(minutes)?;
+            let code = engine.invite(minutes, false)?;
             println!(
                 "{code}\n\nКод одноразовый, действует {minutes} мин. Отправьте его только другу."
             );
@@ -214,7 +214,7 @@ async fn relay_command(engine: &Engine, cmd: RelayCommand) -> Result<()> {
             let mut relay = Relay::create(&host)?;
             if let Some(old) = store
                 .load()?
-                .relays
+                .active_relays()
                 .into_iter()
                 .find(|r| r.url == relay.url)
             {
@@ -223,7 +223,7 @@ async fn relay_command(engine: &Engine, cmd: RelayCommand) -> Result<()> {
             std::fs::write(&out, relay.setup_script(&email, false)?)
                 .with_context(|| format!("не записать {}", out.display()))?;
             store.update(|s| {
-                s.add_relay(relay.clone());
+                s.add_relay(relay.clone(), None, true);
                 Ok(())
             })?;
             println!("Файл установки: {}. В нём секретный токен.", out.display());
@@ -236,14 +236,14 @@ async fn relay_command(engine: &Engine, cmd: RelayCommand) -> Result<()> {
             println!("Если программа запущена, перезапустите её.");
         }
         RelayCommand::List => {
-            let relays = store.load()?.relays;
+            let relays = store.load()?.active_relays();
             if relays.is_empty() {
                 println!("Своих серверов нет, работают публичные.");
             }
             relays.iter().for_each(|r| println!("{}", r.url));
         }
         RelayCommand::Code { host } => {
-            let first = || Some(store.load().ok()?.relays.first()?.host());
+            let first = || Some(store.load().ok()?.active_relays().first()?.host());
             let host = host.or_else(first).context("своих серверов нет")?;
             println!("{}", engine.server_code(&host)?);
         }
@@ -252,7 +252,7 @@ async fn relay_command(engine: &Engine, cmd: RelayCommand) -> Result<()> {
             println!("Удалён. Если программа запущена, перезапустите её.");
         }
         RelayCommand::Check => {
-            let relays = store.load()?.relays;
+            let relays = store.load()?.active_relays();
             ensure!(!relays.is_empty(), "своих серверов нет");
             let mut failed = false;
             for r in &relays {

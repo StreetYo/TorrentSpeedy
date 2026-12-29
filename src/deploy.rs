@@ -198,12 +198,13 @@ pub async fn adopt_loader(
 }
 
 /// Ставит relay и, если просили, загрузчик. Возвращает адрес relay с токеном и ключ загрузчика.
+/// Без загрузчика relay тоже полезен, поэтому неудача с ним не отменяет остального.
 pub async fn install(
     server: &Server,
     host_fingerprint: &str,
     job: Install<'_>,
     progress: impl Fn(String),
-) -> Result<(Relay, Option<EndpointId>)> {
+) -> Result<(Relay, Result<Option<EndpointId>>)> {
     let Install { host, email, .. } = job;
     let mut relay = Relay::create(host)?;
     // Проверяем почту до входа на сервер.
@@ -234,29 +235,39 @@ pub async fn install(
         .await
         .context(t!("установка идёт слишком долго"))??;
 
-    let mut loader = None;
-    if let Some(owner) = job.owner {
-        progress(t!("Передаю загрузчик на сервер...").to_string());
-        let program = root.upload(LOADER).await?;
-        let setup = LoaderSetup {
-            owner,
-            relay: relay.clone(),
-        };
-        let script = loader_script(&program, &setup)?;
-        let installing = root.run(&script, |line| {
-            if !line.starts_with(LOADER_ID) {
-                progress(foreign(line));
-            }
-        });
-        let output = timeout(INSTALL_TIMEOUT, installing)
-            .await
-            .context(t!("установка идёт слишком долго"))??;
-        let id = output.lines().find_map(|l| l.strip_prefix(LOADER_ID));
-        let id = id.and_then(|id| id.trim().parse().ok());
-        loader = Some(id.context(t!("сервер не сообщил ключ загрузчика"))?);
-    }
+    let loader = match job.owner {
+        Some(owner) => {
+            let setup = LoaderSetup {
+                owner,
+                relay: relay.clone(),
+            };
+            install_loader(&root, &setup, &progress).await.map(Some)
+        }
+        None => Ok(None),
+    };
     let _ = session.disconnect(Disconnect::ByApplication, "", "").await;
     Ok((relay, loader))
+}
+
+async fn install_loader(
+    root: &Root<'_>,
+    setup: &LoaderSetup,
+    progress: impl Fn(String),
+) -> Result<EndpointId> {
+    progress(t!("Передаю загрузчик на сервер...").to_string());
+    let program = root.upload(LOADER).await?;
+    let script = loader_script(&program, setup)?;
+    let installing = root.run(&script, |line| {
+        if !line.starts_with(LOADER_ID) {
+            progress(foreign(line));
+        }
+    });
+    let output = timeout(INSTALL_TIMEOUT, installing)
+        .await
+        .context(t!("установка идёт слишком долго"))??;
+    let id = output.lines().find_map(|l| l.strip_prefix(LOADER_ID));
+    let id = id.and_then(|id| id.trim().parse().ok());
+    id.context(t!("сервер не сообщил ключ загрузчика"))
 }
 
 const LOADER_ID: &str = "loader=";
